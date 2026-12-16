@@ -26,7 +26,7 @@ final class SpecMasker
     /**
      * @param array    $model     decoded model document
      * @param \Closure $hiddenFor fn(string $table): ?array lower-cased column/field name => entry
-     *                            (null: the table could not be resolved)
+     *                            (null: the table could not be resolved); $table is the database name
      * @return array{model:array,changed:bool}
      */
     public function mask(array $model, \Closure $hiddenFor): array
@@ -39,7 +39,7 @@ final class SpecMasker
             if (!is_array($entry)) {
                 continue;
             }
-            $hidden = $hiddenFor((string)$table);
+            $hidden = $hiddenFor(self::databaseName((string)$table, $entry));
             if ($hidden === null) {
                 $withheld = isset($entry['sample_data']) || isset($entry['enum_values']);
                 unset($entry['sample_data'], $entry['enum_values']);
@@ -75,5 +75,14 @@ final class SpecMasker
         }
 
         return ['model' => $model, 'changed' => $changed];
+    }
+
+    /**
+     * The database name of a model table. The enriched model lists an aliased table under its
+     * alias, with the database name in `table`; otherwise the key is the database name.
+     */
+    public static function databaseName(string $key, array $entry): string
+    {
+        return is_string($entry['table'] ?? null) && $entry['table'] !== '' ? $entry['table'] : $key;
     }
 }

@@ -3,6 +3,11 @@
 All notable changes to `dreamfactory/df-masking` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semantic versioning.
 
+## [Unreleased]
+
+### Added
+- Support for the enriched data model (`_spec?model=true&enrich=true`), including tables with an alias.
+
 ## [0.1.0] - 2026-11-18
 
 First release, shipped with DreamFactory 7.8.0. Commercial (Gold). Requires DreamFactory 7.8 or

@@ -217,13 +217,19 @@ final class SpecMiddleware
             return new Response($body, 200, $headers);
         }
         foreach ($result['model']['tables'] as $table => $entry) {
-            $hidden = $hiddenFor((string)$table);
-            if (is_array($hidden) && $hidden !== [] && is_array($entry)) {
+            $hidden = is_array($entry) ? $hiddenFor(SpecMasker::databaseName((string)$table, $entry)) : null;
+            if (is_array($hidden) && $hidden !== []) {
                 $names = [];
                 foreach ($hidden as $h) {
                     $names[$h['name']] = true;
                 }
                 $result['model']['tables'][$table]['masked_columns'] = array_keys($names);
+            }
+            foreach (is_array($entry) && is_array($entry['columns'] ?? null) ? $entry['columns'] : [] as $i => $column) {
+                if (is_array($column) && is_array($column['value_meanings'] ?? null)) {
+                    // Keyed by code; codes 0, 1, 2 would otherwise be written as a list.
+                    $result['model']['tables'][$table]['columns'][$i]['value_meanings'] = (object)$column['value_meanings'];
+                }
             }
         }
 

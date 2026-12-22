@@ -101,6 +101,22 @@ final class SpecRequestTest extends EnforcementHarness
         }
     }
 
+    public function testAliasedTableIsResolvedByItsDatabaseName(): void
+    {
+        $this->assertSame('ord', SpecMasker::databaseName('orders', ['table' => 'ord', 'columns' => []]));
+        $this->assertSame('orders', SpecMasker::databaseName('orders', ['columns' => []]));
+        $asked = [];
+        (new SpecMasker(new ResponseMasker(new Masker(str_repeat("\x03", 32)))))->mask(
+            ['tables' => ['orders' => ['table' => 'ord', 'sample_data' => [['id' => 1]]], 'plain' => ['sample_data' => []]]],
+            function (string $table) use (&$asked): array {
+                $asked[] = $table;
+
+                return [];
+            }
+        );
+        $this->assertSame(['ord', 'plain'], $asked);
+    }
+
     public function testNonModelRequestsPassThrough(): void
     {
         $passthrough = new Response('{"openapi":"3.0.0"}');

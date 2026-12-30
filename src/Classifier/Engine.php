@@ -19,6 +19,7 @@ final class Engine
     public const MODE_NAME_ONLY = 'name-only';
     private const INT_TYPES = ['integer', 'bigint', 'smallint', 'id', 'bigid', 'smallid', 'mediumid'];
     private const DATE_TYPES = ['date', 'timestamp', 'timestamptz', 'datetime', 'string'];
+    private const AMOUNT_TYPES = ['decimal', 'float', 'double', 'money'];
 
     private Normalizer $norm;
     private NameMatcher $matcher;
@@ -33,6 +34,19 @@ final class Engine
     private array $dateRoles;
     /** @var list<string> */
     private array $createdTokens;
+    /** @var array<string,list<list<string>>> first token => health words that count anywhere (context.health.words) */
+    private array $healthWords = [];
+    /** @var array<string,list<list<string>>> the same plus those that count in a table name or the same name only (table_words) */
+    private array $healthNames = [];
+    /** @var array<string,list<list<string>>> first word => words of a medical claim (claim_words) */
+    private array $claimWords = [];
+    private int $claimColumns;
+    /** @var array<string,true> */
+    private array $claimOnlyWords;
+    /** @var array<string,true> words that make a column a flag or an amount (flag_words) */
+    private array $flagWords;
+    /** @var array<string,true> words in front of an ambiguous one that do not give it another subject (plain_words) */
+    private array $plainWords;
     /** @var array{0:int,1:int,2:int} */
     private array $ref;
 
@@ -52,6 +66,21 @@ final class Engine
         $this->knownClear = $ctx['known_clear'];
         $this->dateRoles = array_fill_keys($ctx['date_roles'], true);
         $this->createdTokens = $ctx['created_tokens'];
+        $health = $ctx['health'] ?? [];
+        foreach ($health['words'] ?? [] as $seq) {
+            $this->healthWords[$seq[0]][] = $seq;
+            $this->healthNames[$seq[0]][] = $seq;
+        }
+        foreach ($health['table_words'] ?? [] as $seq) {
+            $this->healthNames[$seq[0]][] = $seq;
+        }
+        foreach ($health['claim_words'] ?? [] as $seq) {
+            $this->claimWords[$seq[0]][] = $seq;
+        }
+        $this->claimColumns = max(1, (int) ($health['claim_columns'] ?? 3));
+        $this->claimOnlyWords = array_fill_keys($health['claim_only_words'] ?? [], true);
+        $this->flagWords = array_fill_keys($health['flag_words'] ?? [], true);
+        $this->plainWords = array_fill_keys($health['plain_words'] ?? [], true);
     }
 
     public function normalizer(): Normalizer
@@ -120,6 +149,15 @@ final class Engine
     {
         $hybrid = $mode === self::MODE_HYBRID;
         $rows = $sample['rows'] ?? [];
+        // Names such as "result" or "condition" are about health only next to other health data:
+        // the table name and the names of the other columns tell (see healthContext()).
+        $tctx['health_table'] = $this->mentionsHealth($tctx['tokens'], $this->healthNames) || $this->isMedicalClaim($t);
+        $tctx['health_columns'] = [];
+        foreach ($t->columns as $c) {
+            if ($this->isHealthColumn($c)) {
+                $tctx['health_columns'][$c->name] = true;
+            }
+        }
         $facts = [];
         foreach ($t->columns as $c) {
             $facts[$c->name] = $this->columnFacts($c, $tctx);
@@ -187,7 +225,7 @@ final class Engine
         $norm = $this->norm->normalize($c->name);
         $qualifier = (!$tctx['person_table'] && $this->matcher->isBareEntityName($norm['tokens']) && $tctx['tokens'] !== [])
             ? [end($tctx['tokens'])] : [];
-        $m = $this->matcher->match($norm, 'column', $qualifier);
+        $m = $this->matcher->match($norm, 'column', $qualifier, $this->predicates($c->name, $c->dfType, $norm['tokens'], $tctx));
         $cm = ['hits' => [], 'suppressed' => []];
         if ($c->comment !== null && trim($c->comment) !== '') {
             $cm = $this->matcher->match($this->norm->normalize($c->comment, false), 'comment');
@@ -200,7 +238,8 @@ final class Engine
                     $usesSibling = true;
                 }
             }
-            if (in_array('id', $h['seq'], true)) {
+            // "member_id", to review next to health data, is a key all the same; "tax_id" is none.
+            if (in_array('id', $h['seq'], true) && $h['review_if'] === []) {
                 $idInPhrase = true;
             }
         }
@@ -352,7 +391,7 @@ final class Engine
             }
             $key = (string) preg_replace('/^.*[.\]]/', '', $path);
             $norm = $this->norm->normalize($key === '*' ? '' : $key);
-            $m = $this->matcher->match($norm);
+            $m = $this->matcher->match($norm, 'column', [], $this->predicates($key, 'string', $norm['tokens'], $tctx));
             $vf = ['name' => $key, 'norm' => $norm, 'df' => 'string', 'db' => 'json', 'size' => null, 'hits' => $m['hits'], 'suppressed' => $m['suppressed'], 'shadowed' => [],
                 'comment_hits' => [], 'hints' => [], 'surrogate' => false, 'explained' => $this->isKnownClear($norm['tokens']) || $m['suppressed'] !== [],
                 'date_role' => $this->intersects($norm['tokens'], $this->dateRoles), 'uses_sibling_class' => false, 'sampleable' => true,
@@ -414,14 +453,16 @@ final class Engine
         $cands = [];
         $gated = [];
         $discoverySuppressed = [];
-        if (!$f['surrogate']) {
+        if ($f['surrogate']) {
+            $cands = $this->keyCandidates($f, $tctx, $tokCols, $sib);
+        } else {
             foreach (array_merge($f['hits'], $f['comment_hits']) as $h) {
-                $g = $this->gate($h['class'], $h['types'], $f);
+                $g = $this->gate($h['class'], $h['types'], $f, $h['last_digits']);
                 if ($g !== null) {
                     $gated[] = ['rule' => $h['rule'], 'reason' => $g];
                     continue;
                 }
-                [$pts, $how] = $this->namePoints($h, $tctx, $tokCols, $f['name'], $sib);
+                [$pts, $how] = $this->namePoints($h, $tctx, $tokCols, $f, $sib);
                 $c = $cands[$h['class']] ?? self::emptyCand();
                 if ($c['name_hit'] === null || $pts > $c['name']) {
                     $c['name'] = $pts;
@@ -434,7 +475,7 @@ final class Engine
         if ($hybrid && !$f['surrogate']) {
             foreach ($f['detectors'] as $r) {
                 $cls = $r['class'];
-                if ($this->gate($cls, null, $f) !== null) {
+                if ($this->gate($cls, null, $f, $cands[$cls]['name_hit']['last_digits'] ?? false) !== null) {
                     continue;
                 }
                 $hasName = isset($cands[$cls]) && $cands[$cls]['name_hit'] !== null;
@@ -462,7 +503,7 @@ final class Engine
             }
             foreach ($cands as $cls => $c) {
                 if ($c['name'] > 0) {
-                    [$cands[$cls]['penalty'], $cands[$cls]['penalty_why']] = $this->penalty($cls, $f);
+                    [$cands[$cls]['penalty'], $cands[$cls]['penalty_why']] = $this->penalty($cls, $f, $c['name_hit']['last_digits'] ?? false);
                 }
             }
             if ($f['free'] !== null) {
@@ -502,6 +543,30 @@ final class Engine
         ];
     }
 
+    /**
+     * What the name of a key column says. Its values are numbers for other tables, so they are not
+     * looked at, and the name alone asks for a person's word: review, never masked for good. Only
+     * a name that ends in the phrase counts: "email_id" is the number of a row about an email,
+     * "member_id" next to health data the number a health plan knows a person by.
+     *
+     * @return array<string,array> class => candidate, as in score()
+     */
+    private function keyCandidates(array $f, array $tctx, array $tokCols, array $sib): array
+    {
+        $review = $this->sc['name']['weak_in_context'];
+        $out = [];
+        foreach ($f['hits'] as $h) {
+            if ($h['end'] !== count($f['norm']['tokens']) - 1 || $this->gate($h['class'], $h['types'], $f, $h['last_digits']) !== null) {
+                continue;
+            }
+            [$pts, $how] = $this->namePoints($h, $tctx, $tokCols, $f, $sib);
+            if ($pts >= $review) {
+                $out[$h['class']] = ['name' => $review, 'name_hit' => $h, 'name_how' => $how] + self::emptyCand();
+            }
+        }
+        return $out;
+    }
+
     /** @param array<string,int> $spans detector id => rows: true when every span found is an IP address */
     private static function onlyIpSpans(array $spans): bool
     {
@@ -522,28 +587,34 @@ final class Engine
     }
 
     /** @return ?string null when the class may hold this column's type, else the reason */
-    private function gate(string $class, ?array $phraseTypes, array $f): ?string
+    private function gate(string $class, ?array $phraseTypes, array $f, bool $lastDigits = false): ?string
     {
-        if ($f['surrogate']) {
-            return 'surrogate';
-        }
         $c = $this->pack->cls($class);
-        $types = $phraseTypes ?? $c['types'];
+        // The last digits fit into a shorter column than the whole, and into a number.
+        $types = $lastDigits ? $this->pack->context()['last_digits']['types'] : $phraseTypes ?? $c['types'];
         if (!in_array($f['df'], $types, true)) {
             return 'type:' . $f['df'];
         }
-        if (isset($c['min_size']) && $f['df'] === 'string' && $f['size'] !== null && $f['size'] < $c['min_size']) {
+        if (!$lastDigits && isset($c['min_size']) && $f['df'] === 'string' && $f['size'] !== null && $f['size'] < $c['min_size']) {
             return 'size:' . $f['size'];
         }
         return null;
     }
 
     /** @return array{0:int,1:string} */
-    private function namePoints(array $h, array $tctx, array $tokCols, string $self, array $sib): array
+    private function namePoints(array $h, array $tctx, array $tokCols, array $f, array $sib): array
     {
         $s = $this->sc['name'];
+        $self = $f['name'];
         if ($h['on'] === 'comment') {
             return ($h['strength'] === 'strong' && $h['demoted_by'] === null) ? [$s['strong_in_comment'], 'comment'] : [0, 'comment_weak_ignored'];
+        }
+        if ($h['last_digits'] && $h['demoted_by'] === null) {
+            // Restricted like the whole. A class whose last digits are printed on receipts and statements asks a person.
+            $holds = $this->predicates($self, $f['df'], $f['norm']['tokens'], $tctx);
+            $whole = $this->pack->cls($h['class'])['last_digits']['points'] === 'name'
+                && ($h['strength'] === 'strong' || array_filter($h['promote_if'], static fn (string $p): bool => $holds($p, $h)) !== []);
+            return [$whole ? $s['strong'] : $s['weak_in_context'], 'last_digits'];
         }
         if ($h['strength'] === 'strong') {
             return $h['demoted_by'] === null ? [$s['strong'], 'strong'] : [$s['demoted_strong'], 'modifier:' . $h['demoted_by']];
@@ -551,18 +622,24 @@ final class Engine
         if ($h['demoted_by'] !== null) {
             return [0, 'modifier:' . $h['demoted_by']];
         }
+        $holds = $this->predicates($self, $f['df'], $f['norm']['tokens'], $tctx);
+        $review = null;
+        foreach ($h['review_if'] as $pred) {
+            if ($holds($pred, $h)) {
+                $review = [$s['weak_in_context'], 'review:' . $pred];
+                break;
+            }
+        }
         if ($h['plural']) {
-            return [$s['weak'], 'plural'];
+            return $review ?? [$s['weak'], 'plural'];
         }
         $linked = false;
         foreach ($h['promote_if'] as $pred) {
             $ok = match (true) {
-                $pred === 'person_table' => $tctx['person_table'] || $h['person_prefix'],
                 $pred === 'person_linked' => false,
                 str_starts_with($pred, 'sibling_class:') => isset($sib[substr($pred, 14)]),
                 str_starts_with($pred, 'sibling_name:') => array_diff_key($tokCols[substr($pred, 13)] ?? [], [$self => true]) !== [],
-                str_starts_with($pred, 'table_token:') => in_array(substr($pred, 12), $tctx['tokens'], true),
-                default => false,
+                default => $holds($pred, $h),
             };
             if ($pred === 'person_linked' && $tctx['person_linked']) {
                 $linked = true;
@@ -571,7 +648,122 @@ final class Engine
                 return [$s['weak_promoted'], 'promoted:' . $pred];
             }
         }
-        return $linked ? [$s['weak_promoted_linked'], 'promoted:person_linked'] : [$s['weak'], 'weak'];
+        return $linked ? [$s['weak_promoted_linked'], 'promoted:person_linked'] : ($review ?? [$s['weak'], 'weak']);
+    }
+
+    /**
+     * The predicates of phrase options that a column's name, type and table decide (the sibling
+     * predicates of promote_if need the other columns' verdicts or tokens: see namePoints()):
+     *   person_table     the table holds people, or the word before the phrase is a person noun
+     *   person_linked    the table links to a table of people by a foreign key
+     *   table_token:X    the table name has the word X
+     *   health_context   the table name, another column or the rest of the name mentions health
+     *   health_subject   health_context, and plain_name: for words that go with any subject
+     *                    ("result", "condition"), so "payment_result" is not about health anywhere
+     *   plain_name       no word in front of the phrase gives it another subject ("test_result" and
+     *                    "primary_procedure_code" do not, "customs_procedure_code" does)
+     *   whole_name       the phrase is the whole name of a text column
+     *
+     * @param list<string> $tokens the column's name tokens
+     * @return \Closure(string,array):bool (predicate, phrase occurrence with start, end, person_prefix)
+     */
+    private function predicates(string $column, string $type, array $tokens, array $tctx): \Closure
+    {
+        return fn (string $pred, array $h): bool => match (true) {
+            $pred === 'person_table' => $tctx['person_table'] || $h['person_prefix'],
+            $pred === 'person_linked' => $tctx['person_linked'],
+            $pred === 'health_context' => $this->healthContext($column, $tokens, $h, $tctx),
+            $pred === 'health_subject' => $this->isPlain(array_slice($tokens, 0, $h['start'])) && $this->healthContext($column, $tokens, $h, $tctx),
+            $pred === 'plain_name' => $this->isPlain(array_slice($tokens, 0, $h['start'])),
+            $pred === 'whole_name' => $h['start'] === 0 && $h['end'] === count($tokens) - 1 && in_array($type, ['string', 'text'], true),
+            str_starts_with($pred, 'table_token:') => in_array(substr($pred, 12), $tctx['tokens'], true),
+            default => false,
+        };
+    }
+
+    /** Whether anything around a phrase mentions health: the table name, another column, or the words next to it. */
+    private function healthContext(string $column, array $tokens, array $h, array $tctx): bool
+    {
+        return ($tctx['health_table'] ?? false)
+            || array_diff_key($tctx['health_columns'] ?? [], [$column => true]) !== []
+            || $this->mentionsHealth(array_slice($tokens, 0, $h['start']), $this->healthNames)
+            || $this->mentionsHealth(array_slice($tokens, $h['end'] + 1), $this->healthNames);
+    }
+
+    /**
+     * Whether a table holds medical claims: enough of its columns use words such claims use
+     * (denial, date of service, member, provider), and one of them a word nobody else uses
+     * (claim_only_words, by their first word). A warranty claim has a service date, a gym members.
+     */
+    private function isMedicalClaim(TableMeta $t): bool
+    {
+        $found = [];
+        foreach ($t->columns as $c) {
+            $tokens = $this->norm->normalize($c->name)['tokens'];
+            foreach (array_keys($tokens) as $i) {
+                foreach ($this->claimWords[$tokens[$i]] ?? [] as $seq) {
+                    if (array_slice($tokens, $i, count($seq)) === $seq) {
+                        $found[$seq[0]] = true; // different subjects: denial_code and denial_reason are one
+                    }
+                }
+            }
+        }
+        return count($found) >= $this->claimColumns && array_intersect_key($found, $this->claimOnlyWords) !== [];
+    }
+
+    /**
+     * Whether a column says that the rows of its table are about somebody's health. A flag or an
+     * amount does not: prescription_required is a fact about a product, drug_cost about an expense.
+     * Both are told by the type and by the name, as a flag may be a CHAR(1) and a key a plain NUMBER.
+     */
+    private function isHealthColumn(ColumnMeta $c): bool
+    {
+        $tokens = $this->norm->normalize($c->name)['tokens'];
+        if (!$this->mentionsHealth($tokens, $this->healthWords)) {
+            return false;
+        }
+        $last = end($tokens);
+        if ($c->dfType === 'boolean' || isset($this->flagWords[$tokens[0]]) || isset($this->flagWords[$last])) {
+            return false;
+        }
+        return !in_array($c->dfType, self::AMOUNT_TYPES, true)
+            || $c->isPrimaryKey || $c->isForeignKey || in_array($last, ['id', 'number', 'code'], true);
+    }
+
+    /** True when the words in front of a phrase are health words, person nouns, plain words or single letters (or there are none). */
+    private function isPlain(array $tokens): bool
+    {
+        for ($i = 0, $n = count($tokens); $i < $n; $i++) {
+            $len = $this->healthWordAt($tokens, $i, $this->healthNames);
+            if ($len > 0) {
+                $i += $len - 1;
+            } elseif (!isset($this->plainWords[$tokens[$i]]) && !isset($this->personNouns[$tokens[$i]]) && mb_strlen($tokens[$i]) > 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** @param array<string,list<list<string>>> $words healthWords or healthNames */
+    private function mentionsHealth(array $tokens, array $words): bool
+    {
+        foreach ($tokens as $i => $_) {
+            if ($this->healthWordAt($tokens, $i, $words) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Number of tokens of the health word that starts at $i; 0 when there is none. */
+    private function healthWordAt(array $tokens, int $i, array $words): int
+    {
+        foreach ($words[$tokens[$i]] ?? [] as $seq) {
+            if (array_slice($tokens, $i, count($seq)) === $seq) {
+                return count($seq);
+            }
+        }
+        return 0;
     }
 
     private function valuePoints(array $r, array $f): int
@@ -598,8 +790,11 @@ final class Engine
         return $pts;
     }
 
-    /** @return array{0:int,1:?string} */
-    private function penalty(string $cls, array $f): array
+    /**
+     * @param bool $lastDigits the name says that these are the last digits only: four of them fit as well
+     * @return array{0:int,1:?string}
+     */
+    private function penalty(string $cls, array $f, bool $lastDigits = false): array
     {
         $c = $this->pack->cls($cls);
         $nn = count($f['values']);
@@ -607,7 +802,7 @@ final class Engine
         if (($c['shape'] ?? null) !== null && $nn >= $con['min_non_null']) {
             $ok = 0;
             foreach ($f['values'] as $v) {
-                if (self::shapeOk($c['shape'], $v)) {
+                if (self::shapeOk($c['shape'], $v) || ($lastDigits && self::shapeOk('last_digits', $v))) {
                     $ok++;
                 }
             }
@@ -695,6 +890,7 @@ final class Engine
             'digits_13_19' => (bool) preg_match('/^\d{13,19}$/', str_replace([' ', '-'], '', $v)) || (bool) preg_match('/[*xX#•]{4,}.*\d{4}$/u', $v),
             'id_like' => (bool) preg_match('/^(?=.*\d)[A-Za-z0-9]{5,30}$/', str_replace(['-', '.', ' ', '/'], '', $v)),
             'digits_3_4' => (bool) preg_match('/^\d{3,4}$/', $v),
+            'last_digits' => (bool) preg_match('/^(?:[*xX#•. -]*\d{4}|\d{1,3})$/u', $v),
             'postal_like' => (bool) preg_match('/^(?=.*\d)[A-Za-z0-9 \-]{3,10}$/', $v),
             'parseable_date' => Validators::parseDate($v) !== null || (bool) preg_match('/^(1[89]|20)\d{2}$/', $v),
             'ip_like' => Validators::ipv4($v) || Validators::ipv6($v) || self::ipListHead($v) !== null,

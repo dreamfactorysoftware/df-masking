@@ -44,8 +44,13 @@ final class Hipaa
                     'refs' => ['45 CFR 164.308(a)(1)(ii)(B)'],
                 ],
                 [
+                    'id' => Checks::MASKING_UNDECIDED,
+                    'title' => 'Every column is recognized or decided',
+                    'refs' => ['45 CFR 164.308(a)(1)(ii)(B)'],
+                ],
+                [
                     'id' => Checks::MASKING_CLASSES,
-                    'title' => 'No PHI identifiers marked not sensitive',
+                    'title' => 'No PHI identifiers marked not personal',
                     'refs' => ['45 CFR 164.514(b)(2)(i)'],
                 ],
                 [
@@ -88,6 +93,12 @@ final class Hipaa
                     'id' => Checks::PLATFORM_AUDIT,
                     'title' => 'Reads from every SQL database are logged',
                     'refs' => ['45 CFR 164.312(b)'],
+                ],
+                [
+                    'id' => Checks::PLATFORM_REQUEST_LOG_RETENTION,
+                    'title' => 'The log of reads is kept for 6 years',
+                    'refs' => ['45 CFR 164.316(b)(2)(i)'],
+                    'params' => ['min_days' => 2190],
                 ],
                 [
                     'id' => Checks::PLATFORM_ROOT_ADMIN,

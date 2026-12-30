@@ -30,7 +30,7 @@ final class EvidenceTest extends TestCase
         yield 'penalty' => ['-40 values contradict the class (shape:contains_at:0)', [-40, 'penalty', "Values don't fit the class"]];
         yield 'spans' => ['+75 text validated PII spans in 12 rows (email.syntax)', [75, 'text', 'Personal data inside the text in 12 rows']];
         yield 'few spans' => ['+45 text a few PII spans (strong rows 1, medium rows 4)', [45, 'text', 'Possible personal data inside the text in 4 rows']];
-        yield 'surrogate' => ['. type surrogate key (integer, PK/FK/id) never classifies', [0, 'context', 'Key column, never classified']];
+        yield 'surrogate' => ['. type surrogate key (integer, PK/FK/id) never classifies', [0, 'context', 'Key column, only its name was looked at']];
         yield 'small sample' => ['. sample only 3 non-null of 10 sampled rows; value evidence needs at least 5', [0, 'context', 'Only 3 non-null values sampled']];
         yield 'negative' => ['. name phrase from person_name.weak.0 suppressed by negative "product name"', [0, 'context', '"product name" rules out person name']];
         yield 'type gate' => ['. type email.strong.0 blocked by the type gate (type:integer)', [0, 'context', "An integer column can't hold email"]];

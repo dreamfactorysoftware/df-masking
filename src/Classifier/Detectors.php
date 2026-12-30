@@ -33,7 +33,7 @@ final class Detectors
                     'id' => $d['id'], 'class' => $class, 'strength' => $d['strength'], 'discover' => (bool) ($d['discover'] ?? false),
                     'scope' => $d['scope'] ?? 'value', 'normalize' => $d['normalize'] ?? null, 'prefilter' => $d['prefilter'] ?? null,
                     'regexes' => $regexes, 'validator' => $d['validator'] ?? null, 'params' => $d['params'] ?? [],
-                    'ignore_if_tokens' => $d['ignore_if_tokens'] ?? [], 'column_check' => $d['column_check'] ?? null, 'flag' => $d['flag'] ?? null,
+                    'ignore_if_tokens' => $d['ignore_if_tokens'] ?? [], 'only_if_tokens' => $d['only_if_tokens'] ?? [], 'column_check' => $d['column_check'] ?? null, 'flag' => $d['flag'] ?? null,
                 ];
                 if ($det['validator'] === 'in_vocabulary') {
                     $det['params']['vocabulary'] = array_fill_keys($det['params']['vocabulary'] ?? [], true);
@@ -90,7 +90,7 @@ final class Detectors
             if (!$d['discover'] && !isset($candidates[$d['class']])) {
                 continue;
             }
-            $ignored = false;
+            $ignored = $d['only_if_tokens'] !== [] && array_intersect($d['only_if_tokens'], $ctx['tokens']) === [];
             foreach ($d['ignore_if_tokens'] as $tk) {
                 if (isset($tokens[$tk])) {
                     $ignored = true;

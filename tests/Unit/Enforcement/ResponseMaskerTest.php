@@ -42,7 +42,11 @@ final class ResponseMaskerTest extends TestCase
     {
         $orders = ['card' => ['name' => 'card', 'class' => 'card_number', 'format' => 'last4']];
         $relations = function (string $rel) use ($orders, &$relations): ?array {
-            return $rel === 'orders_by_contact' ? ['hidden' => $orders, 'relations' => null] : null;
+            return match ($rel) {
+                'orders_by_contact' => ['hidden' => $orders, 'relations' => null],
+                'account_by_ssn', 'files_by_ssn' => ['hidden' => [], 'relations' => null, 'withheld' => true],
+                default => null,
+            };
         };
         $withOrders = $this->contact(1) + ['orders_by_contact' => [['id' => 9, 'card' => '4111111111111111'], ['id' => 10, 'card' => null]]];
         $shapes = [
@@ -51,6 +55,7 @@ final class ResponseMaskerTest extends TestCase
             'single' => [$this->contact(3), null],
             'related' => [['resource' => [$withOrders, ['id' => 2, 'name' => 'x', 'orders_by_contact' => []]]], null],
             'related only' => [['resource' => [['id' => 1, 'orders_by_contact' => ['id' => 9, 'card' => '4111111111111111']]]], null],
+            'withheld' => [['resource' => [['id' => 1, 'account_by_ssn' => ['ssn' => '1'], 'files_by_ssn' => [['ssn' => '1']]], ['id' => 2, 'account_by_ssn' => null, 'files_by_ssn' => []]]], null],
             'as_list' => [['resource' => ['jane@x.io', 'joe@x.io']], ['email']],
             'as_list clear id' => [['resource' => [1, 2]], ['id']],
             'no masked key' => [['resource' => [['id' => 1, 'name' => 'x']]], null],

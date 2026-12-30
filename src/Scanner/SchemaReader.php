@@ -93,6 +93,7 @@ final class SchemaReader
                 isUnique: (bool) ($c->isUnique ?? false),
                 comment: $comment,
                 sampleable: $sampled,
+                refField: self::refField($c->refField ?? null),
             );
             $plan[] = [
                 'name' => $name,
@@ -159,6 +160,14 @@ final class SchemaReader
             return array_values($ts->getColumns());
         }
         return array_values((array) ($ts->columns ?? []));
+    }
+
+    /** The one column a foreign key points to; null for keys of several columns. */
+    private static function refField(mixed $field): ?string
+    {
+        $field = is_array($field) && count($field) === 1 ? reset($field) : $field;
+
+        return is_string($field) && $field !== '' ? $field : null;
     }
 
     /** First single-column unique constraint, for tables without a primary key. */

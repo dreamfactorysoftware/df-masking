@@ -2,13 +2,16 @@
 
 namespace DreamFactory\Core\Masking\Scanner;
 
+use DreamFactory\Core\Masking\Callers\LaterColumns;
 use DreamFactory\Core\Masking\Classifier\Engine;
 use DreamFactory\Core\Masking\Classifier\Evidence;
 use DreamFactory\Core\Masking\Classifier\Ruleset;
 use DreamFactory\Core\Masking\Classifier\TableMeta;
 use DreamFactory\Core\Masking\Support\Activity;
+use DreamFactory\Core\Masking\Support\CallerColumns;
 use DreamFactory\Core\Masking\Support\Catalog;
 use DreamFactory\Core\Masking\Support\PolicyVersion;
+use DreamFactory\Core\Masking\Support\Retry;
 use DreamFactory\Core\Masking\Support\RulePattern;
 use DreamFactory\Core\Masking\Support\ScanHistory;
 use DreamFactory\Core\Masking\Support\Settings;
@@ -36,6 +39,9 @@ final class ScanRunner
 {
     public const PENDING_KEY = 'df-masking:scan:pending';
     private const MAX_NAME = 255;
+
+    /** Time for a single table somebody waits for, and for one statement of it (scanTables). */
+    private const TABLE_BUDGET_MS = [4000, 3000];
 
     /** @var list<int> ids of the services this run read successfully (dm_scan.read_services) */
     private array $readIds = [];
@@ -78,6 +84,8 @@ final class ScanRunner
         }
         $state->claim((int) getmypid());
         $summary['scan_id'] = $state->id;
+        // The end of a scan, and what follows from it, belongs to whoever started it.
+        [$actor, $actorId] = ScanState::starter($state->id);
 
         try {
             $targets = Services::covered($service !== '' ? $service : null);
@@ -131,7 +139,7 @@ final class ScanRunner
                 $summary['error'] = 'Could not read ' . self::listNames($failed) . '.';
                 $summary['errors'] = self::errorList($summary);
                 $state->fail($summary['error'], $summary['failed']);
-                Activity::log('scan', 'Scan failed: could not read ' . self::listNames($failedLabels), $target, ['scan_id' => $state->id], Activity::SYSTEM);
+                Activity::log('scan', 'Scan failed: could not read ' . self::listNames($failedLabels), $target, ['scan_id' => $state->id], $actor, $actorId);
                 Log::warning('df-masking: scan ' . $state->id . ' failed: could not read ' . implode(', ', $failed));
                 return $summary;
             }
@@ -149,9 +157,9 @@ final class ScanRunner
             Activity::log('scan', $text, $target, [
                 'scan_id' => $state->id, 'masked' => $summary['masked'], 'review' => $summary['review'], 'clear' => $summary['clear'],
                 'changed' => $summary['changed'], 'duration_ms' => $summary['duration_ms'],
-            ], Activity::SYSTEM);
+            ], $actor, $actorId);
             if ($summary['services'] > 0 && $summary['columns'] > 0) {
-                $summary['mode_switched'] = Settings::afterScanCompleted();
+                $summary['mode_switched'] = Settings::afterScanCompleted($actor, $actorId);
             }
             Log::info(sprintf('df-masking: scan %d finished: %d columns in %d services (%d masked, %d review, %d clear, %d changed) in %d ms',
                 $state->id, $summary['columns'], $summary['services'], $summary['masked'], $summary['review'], $summary['clear'],
@@ -167,7 +175,7 @@ final class ScanRunner
             }
             try {
                 $state->fail($summary['error'], $summary['failed']);
-                Activity::log('scan', 'Scan failed: ' . self::safeMessage($e), $service, ['scan_id' => $state->id], Activity::SYSTEM);
+                Activity::log('scan', 'Scan failed: ' . self::safeMessage($e), $service, ['scan_id' => $state->id], $actor, $actorId);
             } catch (\Throwable $ignored) {
             }
             Log::error('df-masking: scan ' . $state->id . ' failed: ' . get_class($e) . ': ' . self::safeMessage($e));
@@ -190,32 +198,43 @@ final class ScanRunner
         $examples = new Examples();
         $changed = 0;
         DB::table(Tables::COLUMN)->where('source', '!=', 'admin')
-            ->select(['id', 'column_name', 'verdict', 'class', 'score', 'evidence', 'examples'])
+            ->select(['id', 'service_id', 'table_name', 'column_name', 'verdict', 'class', 'score', 'evidence', 'examples'])
             ->chunkById(500, function ($rows) use ($rules, $examples, &$changed): void {
-                foreach ($rows as $row) {
-                    $hit = $rules->matchName((string) $row->column_name);
-                    if ($hit === null || Rules::rank('masked', $hit['class']) <= Rules::rank((string) $row->verdict, $row->class)) {
-                        continue;
+                LaterColumns::tell(Retry::transaction(function () use ($rows, $rules, $examples, &$changed): array {
+                    $n = 0;
+                    $personal = [];
+                    foreach ($rows as $row) {
+                        $hit = $rules->matchName((string) $row->column_name);
+                        if ($hit === null || Rules::rank('masked', $hit['class']) <= Rules::rank((string) $row->verdict, $row->class)) {
+                            continue;
+                        }
+                        $evidence = json_decode((string) $row->evidence, true);
+                        if (!is_array($evidence)) {
+                            $evidence = ['total' => (int) $row->score, 'threshold_mask' => 70, 'threshold_review' => 40, 'lines' => [], 'shapes' => []];
+                        }
+                        $evidence['lines'][] = Evidence::line(Rules::RULE_SCORE, Evidence::KIND_CONTEXT, Rules::describe($hit));
+                        $evidence['total'] = max((int) ($evidence['total'] ?? 0), Rules::RULE_SCORE);
+                        $previous = json_decode((string) $row->examples, true);
+                        DB::table(Tables::COLUMN)->where('id', $row->id)->update([
+                            'verdict' => 'masked',
+                            'class' => $hit['class'],
+                            'tier' => Catalog::tierOf($hit['class']),
+                            'score' => max((int) $row->score, Rules::RULE_SCORE),
+                            'source' => str_starts_with($hit['source'], 'baseline:') ? 'baseline' : 'rule',
+                            'evidence' => ColumnWriter::json($evidence),
+                            'examples' => ColumnWriter::json($examples->reuse($hit['class'], is_array($previous) ? $previous : [])),
+                            'updated_at' => now(),
+                        ]);
+                        if ($row->verdict === 'clear') {
+                            $personal[] = CallerColumns::place((int) $row->service_id, (string) $row->table_name, (string) $row->column_name);
+                        }
+                        $n++;
                     }
-                    $evidence = json_decode((string) $row->evidence, true);
-                    if (!is_array($evidence)) {
-                        $evidence = ['total' => (int) $row->score, 'threshold_mask' => 70, 'threshold_review' => 40, 'lines' => [], 'shapes' => []];
-                    }
-                    $evidence['lines'][] = Evidence::line(Rules::RULE_SCORE, Evidence::KIND_CONTEXT, Rules::describe($hit));
-                    $evidence['total'] = max((int) ($evidence['total'] ?? 0), Rules::RULE_SCORE);
-                    $previous = json_decode((string) $row->examples, true);
-                    DB::table(Tables::COLUMN)->where('id', $row->id)->update([
-                        'verdict' => 'masked',
-                        'class' => $hit['class'],
-                        'tier' => Catalog::tierOf($hit['class']),
-                        'score' => max((int) $row->score, Rules::RULE_SCORE),
-                        'source' => str_starts_with($hit['source'], 'baseline:') ? 'baseline' : 'rule',
-                        'evidence' => ColumnWriter::json($evidence),
-                        'examples' => ColumnWriter::json($examples->reuse($hit['class'], is_array($previous) ? $previous : [])),
-                        'updated_at' => now(),
-                    ]);
-                    $changed++;
-                }
+                    $follows = LaterColumns::follow($personal);
+                    $changed += $n;
+
+                    return $follows;
+                }));
             });
         if ($changed > 0) {
             PolicyVersion::bump();
@@ -265,7 +284,7 @@ final class ScanRunner
                 }
                 $reader = new SchemaReader($svc);
                 $driver = $reader->driver();
-                if (Services::isCostBearing($driver, $info['type'])) {
+                if (Services::isCostBearing($driver, $info['type'], (int) $info['id'])) {
                     $partial = true;
                     continue;
                 }
@@ -300,6 +319,110 @@ final class ScanRunner
             }
         }
         return ['matches' => $matches, 'partial' => $partial];
+    }
+
+    /**
+     * Scans single tables of one service while somebody waits, for instance when a table is chosen
+     * for a key: the result is that of a full scan. Tables a scan has seen with all their columns are
+     * left as they are, so asking again costs next to nothing. No entry in the scan history, and nothing
+     * that follows from a scan of a whole database: neither the mode nor the defaults change.
+     *
+     * Reads each table for a few seconds at most, and starts none after $budgetMs. Databases that bill
+     * per query are classified by column names only.
+     *
+     * @param array $info of Services::covered()
+     * @param list<string> $wanted names of tables
+     * @return array<string,string> table => scanned, known (nothing to do), missing (no such table), failed, or left
+     *         (no time: ask again)
+     * @throws \Throwable when the database cannot be read
+     */
+    public function scanTables(array $info, array $wanted, int $budgetMs = 8000): array
+    {
+        $deadline = hrtime(true) + $budgetMs * 1000000;
+        $out = array_fill_keys($wanted, 'missing');
+        $svc = app('df.service')->getService($info['name']);
+        if (Services::isMissingSqliteFile($svc)) {
+            return $out;
+        }
+        try {
+            $reader = new SchemaReader($svc);
+            $driver = $reader->driver();
+            $names = self::namesOf($svc->getTableNames());
+            if (array_diff($wanted, $names) !== []) {
+                $names = self::namesOf($reader->tableNames()); // made since the list was read
+            }
+            $others = array_map(static fn (string $name) => new TableMeta('', $name, $name, 'table', []), array_values(array_diff($names, $wanted)));
+            $rules = Rules::load();
+            $writer = new ColumnWriter(new Examples());
+            $engine = Ruleset::engine(gmdate('Y-m-d'));
+            $changed = false;
+            foreach (array_intersect($wanted, $names) as $name) {
+                $out[$name] = 'left';
+                if (hrtime(true) > $deadline) {
+                    continue;
+                }
+                try {
+                    $full = $reader->tableSchema($name);
+                    if ($full === null) {
+                        $out[$name] = 'missing';
+                        continue;
+                    }
+                    $d = SchemaReader::describe($full, $driver);
+                    if (self::isKnown((int) $info['id'], $d['meta'])) {
+                        $out[$name] = 'known';
+                        continue;
+                    }
+                    $summary = array_fill_keys(['tables', 'columns', 'masked', 'review', 'clear', 'changed', 'deleted', 'partial_tables', 'unreadable_columns'], 0) + ['name_only' => []];
+                    $done = 0;
+                    $rest = array_values(array_filter(array_diff($wanted, [$name]), static fn (string $n) => in_array($n, $names, true)));
+                    $this->scanService([
+                        'info' => $info, 'service' => $svc, 'driver' => $driver, 'tables' => [$d['meta']->dfName => $d], 'failed_tables' => [],
+                        'others' => array_merge($others, array_map(static fn (string $n) => new TableMeta('', $n, $n, 'table', []), $rest)),
+                        'budget' => self::TABLE_BUDGET_MS,
+                    ], $engine, $rules, $writer, false, $summary, $done, static fn () => null);
+                    $changed = true;
+                    $out[$name] = 'scanned';
+                } catch (\Throwable $e) {
+                    $out[$name] = 'failed';
+                    Log::warning(sprintf("df-masking: could not scan table '%s' of service '%s' (%s)", $name, $info['name'], Sampler::sqlState($e)));
+                }
+            }
+            if ($changed) {
+                PolicyVersion::bump();
+            }
+        } finally {
+            self::release($info['name']);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Whether a scan has seen the table with every column it has now. Columns of a table that was scanned
+     * alone have no scanned_at, which says when the whole database was; what was known from names only is not enough.
+     */
+    private static function isKnown(int $serviceId, TableMeta $meta): bool
+    {
+        $seen = [];
+        foreach (DB::table(Tables::COLUMN)->where('service_id', $serviceId)->where('table_name', $meta->dfName)->get(['table_name', 'column_name', 'scanned_at', 'evidence']) as $row) {
+            $byName = $row->scanned_at === null && !empty(json_decode((string) $row->evidence, true)['name_only']);
+            if ((string) $row->table_name === $meta->dfName && !$byName) {
+                $seen[(string) $row->column_name] = true;
+            }
+        }
+        foreach ($meta->columns as $column) {
+            if (!isset($seen[$column->name]) && mb_strlen($column->name) <= self::MAX_NAME) {
+                return false;
+            }
+        }
+
+        return $seen !== [];
+    }
+
+    /** @return list<string> */
+    private static function namesOf(mixed $tables): array
+    {
+        return array_values(array_map(static fn (object $t): string => (string) $t->name, is_array($tables) ? $tables : []));
     }
 
     // ------------------------------------------------------------------ internals
@@ -409,21 +532,21 @@ final class ScanRunner
     {
         $info = $svc['info'];
         $driver = $svc['driver'];
-        $nameOnly = !$sample && Services::isCostBearing($driver, $info['type']);
+        $nameOnly = !$sample && Services::isCostBearing($driver, $info['type'], (int) $info['id']);
         if ($nameOnly) {
             $summary['name_only'][] = $info['name'];
         }
         $tables = $svc['tables'];
         ksort($tables, SORT_STRING);
         $metas = array_map(static fn ($d) => $d['meta'], array_values($tables));
-        $contexts = $engine->tableContexts($metas);
+        $contexts = $engine->tableContexts(array_merge($metas, $svc['others'] ?? []));
         // No tables: no sampler (opening the connection could create an absent SQLite file).
         $sampler = ($nameOnly || $tables === []) ? null : new Sampler(
             $svc['service']->getConnection(),
             $driver,
             Sampler::PER_WINDOW,
-            (int) config('df-masking.scan.table_budget_ms', 20000),
-            (int) config('df-masking.scan.statement_timeout_ms', 10000),
+            $svc['budget'][0] ?? (int) config('df-masking.scan.table_budget_ms', 20000),
+            $svc['budget'][1] ?? (int) config('df-masking.scan.statement_timeout_ms', 10000),
         );
         $pack = Ruleset::pack();
         $version = Ruleset::version();
@@ -467,12 +590,14 @@ final class ScanRunner
                     'raw' => $values[0] ?? null,
                     'df_type' => $dfTypes[$c->name] ?? null,
                     'name_only' => $nameOnly || $values === null,
+                    'key_kind' => $c->isForeignKey ? 'foreign' : ($c->isPrimaryKey ? 'primary' : null),
+                    'key_ref' => $c->isForeignKey && $c->refTable !== null && $c->refField !== null ? $c->refTable . '.' . $c->refField : null,
                 ];
             }
             unset($s, $values);
             // Computed fields (SELECT db_function) inherit from the columns they read (fix-enforcement).
             $columns = \DreamFactory\Core\Masking\Enforcement\DerivedFields::applyToScan($columns, $d['plan']['columns']);
-            $stats = $writer->write((int) $info['id'], $dfName, $columns, $version);
+            $stats = $writer->write((int) $info['id'], $dfName, $columns, $version, true, !isset($svc['others']));
             $summary['tables']++;
             $summary['columns'] += count($columns);
             foreach (['masked', 'review', 'clear', 'changed', 'deleted'] as $k) {
@@ -480,6 +605,9 @@ final class ScanRunner
             }
             $done += count($meta->columns);
             $report($info['name'] . '.' . $dfName);
+        }
+        if (isset($svc['others'])) {
+            return; // single tables: the others are still there
         }
         // Tables that no longer exist (keep rows of tables that merely failed to load this time).
         $summary['deleted'] += ColumnWriter::deleteTablesExcept((int) $info['id'], array_merge(array_keys($tables), $svc['failed_tables']));

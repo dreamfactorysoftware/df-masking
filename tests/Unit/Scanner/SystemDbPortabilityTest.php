@@ -5,6 +5,7 @@ namespace DreamFactory\Core\Masking\Tests\Unit\Scanner;
 use DreamFactory\Core\Masking\Enforcement\Policy;
 use DreamFactory\Core\Masking\Scanner\ColumnWriter;
 use DreamFactory\Core\Masking\Scanner\Examples;
+use DreamFactory\Core\Masking\Scanner\ScanVerdict;
 use DreamFactory\Core\Masking\Support\Caller;
 use DreamFactory\Core\Masking\Support\Catalog;
 use DreamFactory\Core\Masking\Support\Coverage;
@@ -97,6 +98,7 @@ final class SystemDbPortabilityTest extends TestCase
             method_exists($c, 'flush') ? $c::flush() : $c::forget();
         }
         ScanHistory::forget();
+        ScanVerdict::forget();
         Policy::forget();
     }
 
@@ -263,6 +265,19 @@ final class SystemDbPortabilityTest extends TestCase
             $scope->up();
             ScanHistory::forget();
             $this->assertTrue(ScanHistory::scoped());
+
+            // a decision's reason and the scan's verdict beside it: additive, repeatable, with rows in place
+            $decision = $this->migration('2026_12_25_000001_dm_decision_reason');
+            $both = [ScanVerdict::REASON, ScanVerdict::COLUMN];
+            $decision->up();
+            DB::table(Tables::COLUMN)->where('table_name', 'hr2.collide')->update([ScanVerdict::REASON => str_repeat("\u{E4}", 200)]);
+            $this->assertSame(200, mb_strlen((string)DB::table(Tables::COLUMN)->where('table_name', 'hr2.collide')->value(ScanVerdict::REASON)));
+            $decision->down();
+            $decision->down();
+            $this->assertFalse(Schema::hasColumn(Tables::COLUMN, ScanVerdict::REASON));
+            $decision->up();
+            $this->assertTrue(Schema::hasColumns(Tables::COLUMN, $both));
+            $this->assertSame(8, DB::table(Tables::COLUMN)->where('table_name', 'hr2.collide')->count());
         } finally {
             $this->cleanup();
         }

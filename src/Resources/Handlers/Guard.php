@@ -18,7 +18,7 @@ use DreamFactory\Core\Masking\Support\License;
  *  - loosening real-value access, and lowering the mode from On, need the super admin
  *    (Caller::isSuperAdmin: the df-compliance root admin, or any full sys admin when none is
  *    designated);
- *  - marking a column "not sensitive" needs a full sys admin;
+ *  - marking a column "not personal", or taking a decision back, needs a full sys admin;
  *  - the instance's license level must be Gold (Support\License), checked after the sys admin rule.
  */
 final class Guard
@@ -26,7 +26,10 @@ final class Guard
     public const AI_MESSAGE = 'AI and MCP sessions cannot change Data Masking settings.';
     public const SUPER_ADMIN_MESSAGE = 'Only the super admin can give access.';
     public const LOWER_MODE_MESSAGE = 'Only the super admin can lower the masking mode.';
-    public const SYS_ADMIN_MESSAGE = 'Only a system administrator can mark a column not sensitive.';
+    public const SYS_ADMIN_MESSAGE = 'Only a system administrator can mark a column not personal.';
+
+    public const FORMAT_MESSAGE = 'Only a system administrator can change the format of a column.';
+    public const UNDECIDE_MESSAGE = 'Only a system administrator can take back a column decision.';
 
     private function __construct()
     {

@@ -2,16 +2,27 @@
 
 namespace DreamFactory\Core\Masking\Baselines;
 
+use DreamFactory\Core\Masking\Scanner\ScanVerdict;
 use DreamFactory\Core\Masking\Support\Catalog;
+use DreamFactory\Core\Masking\Support\ColumnGroups;
+use DreamFactory\Core\Masking\Support\MadeUpData;
+use DreamFactory\Core\Masking\Support\ReasonNeeded;
+use DreamFactory\Core\Masking\Support\Sentences;
 use DreamFactory\Core\Masking\Support\Tables;
+use DreamFactory\Core\Masking\Support\TakenBack;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
  * Evidence report for one baseline: instance facts, the evaluated controls, the masking
- * inventory (counts only), who can see real values, and the masking activity of the last 90
- * days. Contains no data values: only settings, counts, names of services, roles, classes and
- * admins, and activity sentences (which never carry values by contract).
+ * inventory (counts only), who can see real values, how often they were read (ReadRecord), and
+ * the masking activity of the last 90 days. Contains no data values: only settings, counts, names of services, roles, classes and
+ * admins, activity sentences (which never carry values by contract), and the reasons people gave
+ * for a decision, in their own words.
+ *
+ * The controls are those of BaselineService::detail(), so a check has the same status in the
+ * report as on the page. The masking and access parts list settings; `in_force` says whether they
+ * have an effect (masking On) or are only prepared (Off, Preview).
  */
 final class Report
 {
@@ -35,13 +46,18 @@ final class Report
 
     /**
      * @param array $detail BaselineService::detail() output for the same snapshot
+     * @param array{id:int,name:string,label:?string}|null $service only this database: its inventory, readers, reads and
+     *        activity. The controls and the settings are those of the instance.
      */
-    public static function build(array $baseline, State $state, array $detail): array
+    public static function build(array $baseline, State $state, array $detail, ?array $service = null): array
     {
-        return [
+        $report = [
             'report' => 'DreamFactory Compliance baseline evidence',
             'generated_at' => Time::iso($state->now),
             'disclaimer' => self::DISCLAIMER,
+            'scope' => $service === null ? null : ['service' => $service['name'], 'label' => trim((string)($service['label'] ?? '')) ?: $service['name']],
+            'services' => $detail['services'],
+            'suggested_service' => $detail['suggested_service'],
             'instance' => self::instance(),
             'baseline' => [
                 'id' => $baseline['id'],
@@ -60,17 +76,45 @@ final class Report
                 'refs' => $c['refs'],
                 'status' => $c['status'],
                 'detail' => $c['detail'],
-            ], $detail['controls']),
+                'code' => $c['code'],
+            ] + (isset($c['params']) ? ['params' => $c['params']] : []) + (isset($c['open_title']) ? ['open_title' => $c['open_title']] : []), $detail['controls']),
             'pending_changes' => $detail['changes'],
             'masking' => [
                 'mode' => $state->mode,
+                'in_force' => $state->mode === 'on',
                 'ai' => $state->ai,
                 'formats' => self::formats($state),
-                'inventory' => self::inventory($state),
+                'column_formats' => $state->columnFormats ?? [],
+                'inventory' => self::inventory($state, $service['id'] ?? null),
+                'marked_not_sensitive' => self::markedNotSensitive($service['id'] ?? null),
             ],
-            'access' => self::access($state),
-            'activity' => self::activity($state),
+            'access' => self::access($state, $service['name'] ?? null),
+            'reads' => ReadRecord::capture($state->now, $service['name'] ?? null),
+            'activity' => self::activity($state, $service['name'] ?? null),
         ];
+
+        return $report + ['incomplete' => self::incomplete($report, $state)];
+    }
+
+    /**
+     * The parts that could not be read this time, by name: settings, inventory, databases, scan_history, decisions,
+     * readers, reads, activity. Empty: the report is complete. What an instance does not record (it has no
+     * request log) is not missing.
+     *
+     * @return list<string>
+     */
+    private static function incomplete(array $report, State $state): array
+    {
+        return array_keys(array_filter([
+            'settings' => $state->errors !== [],
+            'inventory' => isset($report['masking']['inventory']['error']),
+            'databases' => $report['services'] === null,
+            'scan_history' => isset($report['masking']['inventory']['scan_history_error']),
+            'decisions' => isset($report['masking']['marked_not_sensitive']['error']),
+            'readers' => isset($report['access']['readers_error']),
+            'reads' => $report['reads']['not_known_reason'] === ReadRecord::UNREADABLE,
+            'activity' => isset($report['activity']['error']),
+        ]));
     }
 
     /**
@@ -104,9 +148,9 @@ final class Report
         return (string)$csv;
     }
 
-    public static function filename(string $baselineId, int $now, string $extension): string
+    public static function filename(string $baselineId, int $now, string $extension, ?string $service = null): string
     {
-        return sprintf('dreamfactory-%s-baseline-%s.%s', $baselineId, gmdate('Y-m-d', $now), $extension);
+        return sprintf('dreamfactory-%s-baseline-%s%s.%s', $baselineId, $service === null ? '' : preg_replace('/[^A-Za-z0-9_-]+/', '-', $service) . '-', gmdate('Y-m-d', $now), $extension);
     }
 
     /** Keeps a CSV cell from being read as a spreadsheet formula. */
@@ -162,21 +206,24 @@ final class Report
         return $out;
     }
 
-    private static function inventory(State $state): array
+    private static function inventory(State $state, ?int $only): array
     {
+        $covered = array_filter($state->covered ?? [], static fn (array $svc) => $only === null || $svc['id'] === $only);
         $totals = ['masked' => 0, 'review' => 0, 'clear' => 0, 'columns' => 0];
         $services = [];
         $classes = [];
         $tiers = [];
-        $decisions = ['kept_masked' => 0, 'marked_not_sensitive' => 0];
+        $decisions = ['kept_masked' => 0, 'marked_not_sensitive' => 0, 'sample_data' => 0];
 
         try {
             $rows = DB::table(Tables::COLUMN . ' as c')
                 ->join('service as s', 's.id', '=', 'c.service_id')
-                ->groupBy('c.service_id', 's.name', 's.label', 's.type', 'c.verdict', 'c.class', 'c.tier', 'c.source')
+                ->when($only !== null, static fn ($q) => $q->where('c.service_id', $only))
+                ->groupBy('c.service_id', 's.name', 's.label', 's.type', 'c.verdict', 'c.class', 'c.tier', 'c.source', 'c.decided_by', 'c.decided_by_id')
                 ->orderBy('s.name')
                 ->get([
                     'c.service_id', 's.name', 's.label', 's.type', 'c.verdict', 'c.class', 'c.tier', 'c.source',
+                    'c.decided_by', 'c.decided_by_id',
                     DB::raw('COUNT(*) as n'),
                 ]);
         } catch (\Throwable $e) {
@@ -187,9 +234,11 @@ final class Report
 
         $lastScan = [];
         $scanError = [];
-        foreach ($state->covered ?? [] as $svc) {
+        $empty = [];
+        foreach ($covered as $svc) {
             $lastScan[$svc['id']] = $svc['last_scan_at'];
             $scanError[$svc['id']] = $svc['scan_error'] ?? null;
+            $empty[$svc['id']] = !empty($svc['empty']);
         }
 
         foreach ($rows as $row) {
@@ -208,13 +257,14 @@ final class Report
                 'clear' => 0,
                 'last_scanned_at' => Time::iso($lastScan[$sid] ?? null),
                 'scan_error' => $scanError[$sid] ?? null,
+                'empty' => $empty[$sid] ?? false,
             ];
             $services[$sid][$verdict] += $n;
             $totals[$verdict] += $n;
             $totals['columns'] += $n;
 
             if ($row->source === 'admin') {
-                $decisions[$verdict === 'clear' ? 'marked_not_sensitive' : 'kept_masked'] += $n;
+                $decisions[MadeUpData::decided($row) ? 'sample_data' : ($verdict === 'clear' ? 'marked_not_sensitive' : 'kept_masked')] += $n;
             }
             if ($verdict === 'clear' || !is_string($row->class) || $row->class === '') {
                 continue;
@@ -233,8 +283,8 @@ final class Report
             $tiers[$tier][$verdict] += $n;
         }
 
-        // Covered services never scanned still belong in the inventory.
-        foreach ($state->covered ?? [] as $svc) {
+        // Covered services never scanned still belong in the inventory (empty: no tables to scan).
+        foreach ($covered as $svc) {
             $services[$svc['id']] ??= [
                 'service' => $svc['name'],
                 'label' => $svc['label'],
@@ -244,6 +294,7 @@ final class Report
                 'clear' => 0,
                 'last_scanned_at' => Time::iso($svc['last_scan_at']),
                 'scan_error' => $svc['scan_error'] ?? null,
+                'empty' => !empty($svc['empty']),
             ];
         }
 
@@ -255,22 +306,95 @@ final class Report
         $services = array_values($services);
         usort($services, fn ($a, $b) => strcmp($a['service'], $b['service']));
 
+        // The same columns by where they stand, as the list of columns groups them (ColumnGroups); null when unknown.
+        $groups = self::groups(array_column($covered, 'id', 'name'));
+        $services = array_map(static fn (array $s): array => $s + ['groups' => $groups['services'][$s['service']] ?? null], $services);
+
         $inventory = [
             'totals' => $totals,
+            'groups' => $groups['all'],
             'admin_decisions' => $decisions,
             'services' => $services,
             'classes' => array_values($classes),
             'tiers' => array_values($tiers),
         ];
         // last_scanned_at null then means "unknown", not "never scanned".
-        if (array_filter($state->covered ?? [], fn ($svc) => !empty($svc['scan_unknown'])) !== []) {
+        if (array_filter($covered, fn ($svc) => !empty($svc['scan_unknown'])) !== []) {
             $inventory['scan_history_error'] = 'The scan history could not be read.';
         }
 
         return $inventory;
     }
 
-    private static function access(State $state): array
+    /**
+     * @param array<string,int> $services name => id
+     * @return array{all:?array<string,int>,services:array<string,array<string,int>>}
+     */
+    private static function groups(array $services): array
+    {
+        try {
+            $counts = ColumnGroups::counts(array_values($services));
+        } catch (\Throwable $e) {
+            self::warn('groups of columns', $e);
+
+            return ['all' => null, 'services' => []];
+        }
+        $all = [];
+        foreach (ColumnGroups::ALL as $group) {
+            $all[$group] = array_sum(array_column($counts, $group));
+        }
+
+        return ['all' => $all, 'services' => array_map(static fn (int $id): array => $counts[$id], $services)];
+    }
+
+    /**
+     * The columns a person marked not personal, with who, when and why (null where nobody gave a
+     * reason, reason_needed where one is needed). They are not masked on that person's word, so the
+     * report names each one. Those that came decided with made-up records are no person's word: `sample_data` counts them.
+     *
+     * @return array{total:int,sample_data:int,entries:list<array>,truncated:bool,error?:string}
+     */
+    private static function markedNotSensitive(?int $only): array
+    {
+        $result = ['total' => 0, 'sample_data' => 0, 'entries' => [], 'truncated' => false];
+        try {
+            $query = DB::table(Tables::COLUMN . ' as c')
+                ->join('service as s', 's.id', '=', 'c.service_id')
+                ->when($only !== null, static fn ($q) => $q->where('c.service_id', $only))
+                ->where('c.source', 'admin')
+                ->where('c.verdict', 'clear');
+            $made = static fn ($q) => $q->whereIn('c.service_id', MadeUpData::ids())->where('c.decided_by', MadeUpData::BY)->whereNull('c.decided_by_id');
+            $result['sample_data'] = (clone $query)->where($made)->count();
+            $query->whereNot($made);
+            $result['total'] = (clone $query)->count();
+            $fields = ['s.name', 'c.table_name', 'c.column_name', 'c.detected_class', 'c.decided_by', 'c.decided_at'];
+            $rows = $query->orderBy('s.name')->orderBy('c.table_name')->orderBy('c.column_name')
+                ->limit(self::ACTIVITY_MAX_ENTRIES)
+                ->get(array_merge($fields, array_map(static fn (string $f) => 'c.' . $f, array_merge(
+                    ReasonNeeded::FIELDS,
+                    ScanVerdict::stored() ? [ScanVerdict::REASON, ScanVerdict::COLUMN] : []
+                ))));
+            $health = ReasonNeeded::healthTables();
+            foreach ($rows as $row) {
+                $result['entries'][] = [
+                    'column' => $row->name . '.' . $row->table_name . '.' . $row->column_name,
+                    'detected_class' => $row->detected_class,
+                    'decided_by' => $row->decided_by,
+                    'decided_at' => Time::iso(Time::ts($row->decided_at)),
+                    'reason' => $row->{ScanVerdict::REASON} ?? null,
+                    'reason_needed' => ReasonNeeded::of($row, $health),
+                ];
+            }
+            $result['truncated'] = $result['total'] > count($result['entries']);
+        } catch (\Throwable $e) {
+            self::warn('decisions', $e);
+            $result['error'] = 'The decisions about columns could not be read.';
+        }
+
+        return $result;
+    }
+
+    private static function access(State $state, ?string $service): array
     {
         $grants = [];
         foreach ($state->grants ?? [] as $grant) {
@@ -282,22 +406,49 @@ final class Report
         }
         $roles = [];
         foreach ($state->roles ?? [] as $role) {
-            if ($role['enabled']) {
+            if ($role['enabled'] && empty($role['enforce'])) { // masked in every mode wins
                 $roles[] = ['role' => $role['name'], 'scope' => $role['scope']];
             }
         }
 
         return [
+            'in_force' => $state->mode === 'on',
             'admins_mode' => $state->adminsMode,
             'admin_grants' => $state->adminsMode === 'selected' ? $grants : [],
             'ai' => $state->ai,
             'roles_with_real_values' => $roles,
             'root_admin_designated' => $state->platformValue('root_admin'),
-        ];
+            'roles_masked_in_every_mode' => $state->enforcedRoles(),
+            'admins_masked_in_every_mode' => $state->adminsMasked,
+            'ai_as_admin_masked_in_every_mode' => $state->aiAdminsMasked || $state->adminsMasked && $state->ai === 'masked',
+            // Single columns otherwise than a caller gets them in general: `exceptions` of the readers.
+            'callers_with_real_columns' => array_values($state->realColumns),
+        ] + self::readers($service);
     }
 
-    private static function activity(State $state): array
+    /** Who can read sensitive columns, by the way they come in, and the people without a role. */
+    private static function readers(?string $service): array
     {
+        try {
+            $readers = new Readers($service);
+
+            return [
+                'readers' => $readers->list(null, true),
+                'keys' => $readers->keys(),
+            ] + Readers::peopleWithoutRole(self::ACTIVITY_MAX_ENTRIES);
+        } catch (\Throwable $e) {
+            self::warn('readers', $e);
+
+            return ['readers' => null, 'keys' => null, 'users_without_role' => null, 'users_without_role_total' => null, 'readers_error' => 'Who can read these columns could not be determined.'];
+        }
+    }
+
+    private static function activity(State $state, ?string $service): array
+    {
+        // Of one database: what names it or something in it, and what counts for all of them.
+        $of = static fn ($q) => $service === null ? $q : $q->where(static fn ($w) => $w
+            ->where('target', $service)->orWhereRaw("target LIKE ? ESCAPE '!'", [strtr($service, ['!' => '!!', '%' => '!%', '_' => '!_']) . '.%'])
+            ->orWhere(static fn ($g) => $g->whereNull('target')->whereIn('kind', ['mode', 'access'])));
         $since = $state->now - self::ACTIVITY_DAYS * 86400;
         $sinceAt = Time::carbon($since);
         $result = [
@@ -305,11 +456,12 @@ final class Report
             'total' => 0,
             'by_kind' => [],
             'entries' => [],
+            'tried' => 0,
             'truncated' => false,
         ];
 
         try {
-            $byKind = DB::table(Tables::ACTIVITY)
+            $byKind = $of(DB::table(Tables::ACTIVITY))
                 ->where('created_at', '>=', $sinceAt)
                 ->groupBy('kind')
                 ->orderBy('kind')
@@ -319,22 +471,29 @@ final class Report
                 $result['total'] += (int)$row->n;
             }
 
-            $rows = DB::table(Tables::ACTIVITY)
+            $rows = $of(DB::table(Tables::ACTIVITY))
                 ->where('created_at', '>=', $sinceAt)
                 ->orderBy('created_at', 'desc')
                 ->orderBy('id', 'desc')
                 ->limit(self::ACTIVITY_MAX_ENTRIES)
                 ->get(['id', 'created_at', 'actor', 'kind', 'text', 'target']);
+            $back = TakenBack::since($since);
             foreach ($rows as $row) {
+                $undone = $back['undone'][(int)$row->id] ?? null;
+                $undoes = $back['undoes'][(int)$row->id] ?? null;
                 $result['entries'][] = [
                     'id' => (int)$row->id,
                     'at' => Time::iso(Time::ts($row->created_at)),
                     'actor' => (string)$row->actor,
                     'kind' => (string)$row->kind,
-                    'text' => (string)$row->text,
+                    'text' => Sentences::said((string)$row->text),
                     'target' => $row->target !== null ? (string)$row->target : null,
+                    'undone' => $undone,
+                    'undoes' => $undoes['id'] ?? null,
+                    'tried' => ($undone['tried'] ?? false) || ($undoes['tried'] ?? false),
                 ];
             }
+            $result['tried'] = count(array_filter($result['entries'], static fn (array $e): bool => $e['undone']['tried'] ?? false));
             $result['truncated'] = $result['total'] > count($result['entries']);
         } catch (\Throwable $e) {
             self::warn('activity', $e);

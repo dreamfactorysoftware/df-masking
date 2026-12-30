@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\Log;
  * The masking activity log (dm_activity), shown on the admin UI's Activity tab and exported by
  * the Compliance baseline evidence report.
  *
- * Text style follows the UI ("Masking set to Preview", "Kept masked as Username",
+ * Text style follows the UI ("Masking set to On", "Kept masked as Username",
  * "Blocked an attempt to change access"). Callers MUST NOT put data values into text, target or
  * meta: only column/table/service names, class ids, counts and people's display names.
  *
@@ -32,8 +32,41 @@ final class Activity
     /** One in N writes also prunes rows older than the retention window. */
     private const PRUNE_LOTTERY = 200;
 
+    /** Who answered, while by() runs. */
+    private static ?string $by = null;
+
+    /** The administrator who acts for them, when one does. */
+    private static ?int $byId = null;
+
     private function __construct()
     {
+    }
+
+    /**
+     * Runs $do; what it changes is logged in the name of somebody without an account (origin `answer`).
+     *
+     * @template T
+     * @param \Closure():T $do
+     * @param int|null $id the account of an administrator who writes this down or puts it live; also for by() with the
+     *                     same name within $do
+     * @return T
+     */
+    public static function by(string $name, \Closure $do, ?int $id = null): mixed
+    {
+        [$before, $beforeId] = [self::$by, self::$byId];
+        self::$byId = $id ?? ($name === $before ? $beforeId : null);
+        self::$by = $name;
+        try {
+            return $do();
+        } finally {
+            [self::$by, self::$byId] = [$before, $beforeId];
+        }
+    }
+
+    /** The name by() was given, null outside of it. */
+    public static function byName(): ?string
+    {
+        return self::$by;
     }
 
     /**
@@ -42,22 +75,28 @@ final class Activity
      * @param string|null $target "service.table.column", a pattern, a baseline id, ...
      * @param array       $meta   small JSON-able context; never values
      * @param string|null $actor  null => Caller::current()->label()
+     * @param int|null    $actorId user id that goes with a given $actor; null => the caller's
      */
-    public static function log(string $kind, string $text, ?string $target = null, array $meta = [], ?string $actor = null): void
+    public static function log(string $kind, string $text, ?string $target = null, array $meta = [], ?string $actor = null, ?int $actorId = null): void
     {
         try {
             if (!in_array($kind, self::KINDS, true)) {
                 throw new \InvalidArgumentException("Unknown activity kind '$kind'.");
             }
-            $actorId = null;
-            if ($actor === null) {
+            if ($actor === null && self::$by !== null) {
+                $actor = self::$by;
+                $actorId = self::$byId;
+            } elseif ($actor === null) {
                 $caller = Caller::current();
                 $actor = $caller->label();
                 $actorId = $caller->userId();
-            } elseif ($actor !== self::SYSTEM && $actor !== self::CONSOLE) {
+            } elseif ($actor === self::SYSTEM || $actor === self::CONSOLE) {
+                $actorId = null;
+            } elseif ($actorId === null) {
                 $actorId = Caller::current()->userId();
             }
 
+            $meta += Origin::meta($meta, $kind);
             DB::table(Tables::ACTIVITY)->insert([
                 'created_at' => now(),
                 'actor' => self::clip($actor, 255),
@@ -83,7 +122,7 @@ final class Activity
      * Logs at most once per $seconds for the same $key (e.g. one "would mask" row per caller and
      * table per hour). The key is hashed; it may contain names but never values.
      */
-    public static function logThrottled(string $key, int $seconds, string $kind, string $text, ?string $target = null, array $meta = []): void
+    public static function logThrottled(string $key, int $seconds, string $kind, string $text, ?string $target = null, array $meta = [], ?string $actor = null): void
     {
         try {
             if (!Cache::add(self::THROTTLE_PREFIX . sha1($key), 1, max(1, $seconds))) {
@@ -92,7 +131,7 @@ final class Activity
         } catch (\Throwable $e) {
             // No cache: log anyway rather than lose the event.
         }
-        self::log($kind, $text, $target, $meta);
+        self::log($kind, $text, $target, $meta, $actor);
     }
 
     /** Deletes rows older than config df-masking.activity_retention_days (default 400). */

@@ -160,12 +160,19 @@ class MaskingCommand extends Command
             ->where(Tables::ROLE_ACCESS . '.enabled', true)
             ->orderBy('role.name')
             ->get(['role.name', Tables::ROLE_ACCESS . '.scope']);
+        $names = static fn (?array $ids): array => ($ids ?? []) === [] ? [] : DB::table('role')->whereIn('id', $ids)->orderBy('name')->pluck('name')->all();
+        $enforced = $names(Settings::enforcedRoles());
+        $enforcedAi = $names(Settings::maskedAlways()['enforce_ai']);
         $status = [
             'mode' => Settings::mode(),
             'ai' => Settings::ai(),
             'admins' => Settings::adminsMode(),
             'grants' => $grants,
             'roles' => array_map(fn ($r) => ['role' => $r->name, 'scope' => $r->scope], $roles->all()),
+            'enforced_roles' => $enforced,
+            'enforced_ai_roles' => $enforcedAi,
+            'admins_masked' => Settings::adminsMasked(),
+            'ai_admins_masked' => Settings::aiAdminsMasked(),
             'scan' => $scan,
             'counts' => $counts,
             'covered' => array_map(fn ($s) => $s['name'], Coverage::covered()),
@@ -179,6 +186,15 @@ class MaskingCommand extends Command
 
         $this->line('Data Masking');
         $this->line('  Mode:               ' . self::MODE_LABELS[$status['mode']]);
+        $always = array_merge(
+            $enforced,
+            array_map(static fn (string $role): string => "AI sessions of $role", array_values(array_diff($enforcedAi, $enforced))),
+            $status['admins_masked'] ? ['admins'] : [],
+            $status['ai_admins_masked'] ? ['AI signed in as an admin'] : []
+        );
+        if ($always !== []) {
+            $this->line('  Masked in any mode: ' . implode(', ', $always));
+        }
         $this->line('  AI and MCP:         ' . ($status['ai'] === 'masked' ? 'always masked' : 'same as admins'));
         $this->line('  Admins:             ' . ($status['admins'] === 'none' ? 'masked (no one sees real values)' : $status['admins']));
         foreach ($grants as $g) {
@@ -196,7 +212,7 @@ class MaskingCommand extends Command
                 $this->line('    could not read ' . $f['service'] . ': ' . $f['reason']);
             }
         }
-        $this->line(sprintf('  Columns:            %d masked, %d to review, %d not sensitive', $counts['masked'], $counts['review'], $counts['clear']));
+        $this->line(sprintf('  Columns:            %d masked, %d to review, %d not personal', $counts['masked'], $counts['review'], $counts['clear']));
         $this->line('  Covered services:   ' . ($status['covered'] ? implode(', ', $status['covered']) : 'none'));
         if ($status['uncovered']) {
             $this->line('  Not covered:        ' . implode(', ', $status['uncovered']) . ' (AI sessions are blocked from these when mode is On)');
@@ -271,7 +287,7 @@ class MaskingCommand extends Command
             $columns = (int)($summary['columns'] ?? 0);
             $services = (int)($summary['services'] ?? 0);
             $this->info(sprintf(
-                'Scan finished: %d %s in %d %s (%d masked, %d to review, %d not sensitive).',
+                'Scan finished: %d %s in %d %s (%d masked, %d to review, %d not personal).',
                 $columns,
                 $columns === 1 ? 'column' : 'columns',
                 $services,
@@ -308,7 +324,7 @@ class MaskingCommand extends Command
         $changed = $mode !== Settings::mode();
         Settings::set(Settings::MODE, $mode);
         if ($changed) {
-            Activity::log('mode', 'Masking set to ' . self::MODE_LABELS[$mode], null, ['via' => 'cli'], Activity::CONSOLE);
+            Activity::log('mode', $mode === 'preview' ? 'New keys get real values' : 'Masking set to ' . self::MODE_LABELS[$mode], null, ['via' => 'cli'], Activity::CONSOLE);
         }
         $this->info('Masking mode: ' . self::MODE_LABELS[$mode] . ($changed ? '' : ' (unchanged)'));
 
@@ -342,7 +358,7 @@ class MaskingCommand extends Command
         }
         PolicyVersion::bump();
         $this->info("$admin->email sees real values " . self::SPANS[$duration] . ($expires ? ' (until ' . Time::iso($expires) . ')' : '') . '.');
-        if (Settings::ai() === 'masked') {
+        if (Settings::ai() === 'masked' || Settings::aiAdminsMasked()) {
             $this->line('AI and MCP sessions stay masked for this admin.');
         }
 

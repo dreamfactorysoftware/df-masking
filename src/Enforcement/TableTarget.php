@@ -18,7 +18,9 @@ final class TableTarget
      * @param array<string,array{name:string,column:string,type:?string,db_type:?string,virtual?:bool,select_fn?:?string,filter_fn?:?string}> $fields
      *        select_fn / filter_fn: the field's SELECT / FILTER db_function (DreamFactory computes
      *        the value, or the filtered expression, with it), null when it has none
-     * @param array<string,array{name:string,type:string,ref_service_id:?int,ref_table:?string}> $relations
+     * @param array<string,array{name:string,type:string,ref_service_id:?int,ref_table:?string,link?:array<string,string>}> $relations
+     *        link: the fields of this table (lower-cased) that hold the same value as a column of the other one
+     *        (lower-cased real name); empty for records linked through a third table
      * @param list<string> $primaryKey lower-cased field names
      */
     public function __construct(
@@ -181,6 +183,7 @@ final class TableTarget
                 'type' => (string)$relation->type,
                 'ref_service_id' => isset($relation->refServiceId) ? (int)$relation->refServiceId : null,
                 'ref_table' => isset($relation->refTable) ? (string)$relation->refTable : null,
+                'link' => self::linkOf($relation, $byColumn),
             ];
         }
 
@@ -198,6 +201,26 @@ final class TableTarget
             $relations,
             $primaryKey,
         );
+    }
+
+    /**
+     * @param array<string,string> $byColumn lower-cased real column name => field name
+     * @return array<string,string>
+     */
+    private static function linkOf(object $relation, array $byColumn): array
+    {
+        $own = array_values((array)($relation->field ?? []));
+        $other = array_values((array)($relation->refField ?? []));
+        if ((string)$relation->type === 'many_many' || count($own) !== count($other)) {
+            return [];
+        }
+        $out = [];
+        foreach ($own as $i => $column) {
+            $column = strtolower(trim((string)$column));
+            $out[strtolower($byColumn[$column] ?? $column)] = strtolower(trim((string)$other[$i]));
+        }
+
+        return $out;
     }
 
     /** The column's db_function for one use (DbFunctionUses::SELECT / FILTER), or null. */

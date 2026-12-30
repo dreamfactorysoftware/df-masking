@@ -42,8 +42,13 @@ final class Soc2
                     'refs' => ['SOC 2 C1.1'],
                 ],
                 [
+                    'id' => Checks::MASKING_UNDECIDED,
+                    'title' => 'Every column is recognized or decided',
+                    'refs' => ['SOC 2 C1.1'],
+                ],
+                [
                     'id' => Checks::MASKING_CLASSES,
-                    'title' => 'No restricted columns marked not sensitive',
+                    'title' => 'No restricted columns marked not personal',
                     'refs' => ['SOC 2 C1.1', 'SOC 2 CC6.1'],
                 ],
                 [

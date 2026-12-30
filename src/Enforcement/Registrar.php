@@ -29,6 +29,8 @@ final class Registrar
     public const POST_PROCESS = 'DreamFactory\\Core\\Events\\PostProcessApiEvent';
     public const FINAL = 'DreamFactory\\Core\\Events\\ApiEvent';
 
+    public const TERMINATING = 'Illuminate\\Foundation\\Events\\Terminating';
+
     public const MIDDLEWARE_ALIAS = 'df.masking';
 
     private function __construct()
@@ -55,8 +57,13 @@ final class Registrar
         $events->listen(self::FINAL, function ($event) use ($app): void {
             $app->make(Listener::class)->onFinal($event);
         });
+        // After the answer has been sent, before the middleware's terminate() (the request log).
+        $events->listen(self::TERMINATING, static function (): void {
+            AnsweredFields::publish();
+        });
 
         $app->booted(function () use ($app): void {
+            self::aroundMcp($app);
             try {
                 $router = $app['router'];
                 $router->aliasMiddleware(self::MIDDLEWARE_ALIAS, SpecMiddleware::class);
@@ -70,5 +77,21 @@ final class Registrar
                 Log::error('df-masking: could not register the _spec middleware: ' . $e->getMessage());
             }
         });
+    }
+
+    /** Outside the middleware of df-mcp-server, which answers /mcp/{service} itself. */
+    private static function aroundMcp(Application $app): void
+    {
+        if (!class_exists('DreamFactory\\Core\\McpServer\\Http\\Middleware\\McpStreamMiddleware')) {
+            return;
+        }
+        try {
+            $kernel = $app->make(\Illuminate\Contracts\Http\Kernel::class);
+            if (method_exists($kernel, 'prependMiddleware')) {
+                $kernel->prependMiddleware(McpMaskedFields::class);
+            }
+        } catch (\Throwable $e) {
+            Log::warning('df-masking: masked fields are not named in MCP answers: ' . $e->getMessage());
+        }
     }
 }

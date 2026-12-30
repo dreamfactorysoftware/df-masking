@@ -20,6 +20,8 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
  *
  *   GET    system/security_baseline                     every baseline with its live score
  *   GET    system/security_baseline/{id}[?mode=on]      controls + `changes` Apply would make now
+ *   GET    system/security_baseline/{id}/rules          the columns its detection rules would match
+ *   PATCH  system/security_baseline/{id}               {chosen: bool} the one all admins work towards
  *   POST   system/security_baseline/{id}/apply          {mode?: 'on'} adopt + apply; returns the detail
  *   DELETE system/security_baseline/{id}               stop tracking (settings stay)
  *   GET    system/security_baseline/{id}/report[?format=json|csv][&download=true]  evidence
@@ -34,7 +36,8 @@ class SecurityBaseline extends BaseRestResource
 {
     private const SUB_APPLY = 'apply';
     private const SUB_REPORT = 'report';
-
+    private const SUB_RULES = 'rules';
+    private const SUB_READERS = 'readers';
 
     protected static function getResourceIdentifier()
     {
@@ -59,11 +62,31 @@ class SecurityBaseline extends BaseRestResource
             return $this->report($id);
         }
 
+        if ($sub === self::SUB_RULES) {
+            return BaselineService::rules($id);
+        }
+
+        if ($sub === self::SUB_READERS) {
+            $control = $this->request->getParameter('control');
+
+            return BaselineService::readers($id, is_string($control) ? trim($control) : '');
+        }
+
         throw new NotFoundException("Resource '{$this->resourcePath}' not found for service '{$this->getServiceName()}'.");
     }
 
     protected function handlePOST()
     {
+        if ($this->subResource() === self::SUB_READERS) { // what a change would leave open; nothing is stored
+            self::requireSysAdmin(false);
+            $control = $this->request->getPayloadData('control');
+            $change = $this->request->getPayloadData('change');
+            if (!is_array($change) || $change === []) {
+                throw new BadRequestException('Send change: the body of PATCH system/data_masking/callers.');
+            }
+
+            return BaselineService::readers($this->baselineId(), is_string($control) ? trim($control) : '', $change);
+        }
         self::requireSysAdmin(true);
         $id = $this->baselineId();
         if ($this->subResource() !== self::SUB_APPLY) {
@@ -78,6 +101,22 @@ class SecurityBaseline extends BaseRestResource
         }
 
         return BaselineService::apply($id, $mode === null ? null : strtolower(trim($mode)));
+    }
+
+    protected function handlePATCH()
+    {
+        self::requireSysAdmin(true);
+        $id = $this->baselineId();
+        if ($this->subResource() !== null) {
+            throw new BadRequestException('Use PATCH system/security_baseline/{id} to choose a baseline.');
+        }
+        $chosen = $this->request->getPayloadData('chosen');
+        if (!is_bool($chosen)) {
+            throw new BadRequestException('Send chosen: true or false.');
+        }
+        Guard::denyAi('Blocked an AI session from choosing the ' . BaselineRegistry::get($id)['name'] . ' baseline', $id);
+
+        return BaselineService::choose($id, $chosen);
     }
 
     protected function handleDELETE()
@@ -144,11 +183,14 @@ class SecurityBaseline extends BaseRestResource
             throw new BadRequestException("format must be 'json' or 'csv'.");
         }
         $download = $this->request->getParameterAsBool('download');
-        $report = BaselineService::report($id);
+        $service = $this->request->getParameter('service');
+        $service = is_string($service) && trim($service) !== '' ? trim($service) : null;
+        $report = BaselineService::report($id, $service);
+        $service = $report['scope']['service'] ?? null;
         $now = strtotime((string)$report['generated_at']) ?: time();
 
         if ($format === 'csv') {
-            return self::csvResponse(Report::csv($report), Report::filename($id, $now, 'csv'));
+            return self::csvResponse(Report::csv($report), Report::filename($id, $now, 'csv', $service));
         }
 
         if ($download) {
@@ -156,7 +198,7 @@ class SecurityBaseline extends BaseRestResource
                 $report,
                 null,
                 ServiceResponseInterface::HTTP_OK,
-                ['Content-Disposition' => 'attachment; filename="' . Report::filename($id, $now, 'json') . '"']
+                ['Content-Disposition' => 'attachment; filename="' . Report::filename($id, $now, 'json', $service) . '"']
             );
         }
 
@@ -222,6 +264,20 @@ class SecurityBaseline extends BaseRestResource
                     ],
                     'responses' => $ok,
                 ],
+                'patch' => [
+                    'summary' => 'Choose the baseline this instance works towards.',
+                    'description' => 'One setting for all administrators. Nothing else changes: use apply for the settings a baseline requires.',
+                    'operationId' => 'choose' . $capitalized . 'SecurityBaseline',
+                    'parameters' => [$idParam],
+                    'requestBody' => [
+                        'content' => [
+                            'application/json' => [
+                                'schema' => ['type' => 'object', 'properties' => ['chosen' => ['type' => 'boolean']]],
+                            ],
+                        ],
+                    ],
+                    'responses' => $ok,
+                ],
                 'delete' => [
                     'summary' => 'Stop tracking a baseline. Settings it applied stay as they are.',
                     'operationId' => 'delete' . $capitalized . 'SecurityBaseline',
@@ -253,10 +309,51 @@ class SecurityBaseline extends BaseRestResource
                     'responses' => $ok,
                 ],
             ],
+            $path . '/{id}/rules' => [
+                'get' => [
+                    'summary' => 'Show which known columns the detection rules of a baseline would match.',
+                    'description' => 'Changes nothing. new counts the columns a rule would mask that are not masked now. '
+                        . 'why explains a rule that matches no column: key_column, not_scanned or no_such_name.',
+                    'operationId' => 'get' . $capitalized . 'SecurityBaselineRules',
+                    'parameters' => [$idParam],
+                    'responses' => $ok,
+                ],
+            ],
+            $path . '/{id}/readers' => [
+                'get' => [
+                    'summary' => 'Everybody a check about real values speaks of, in one list.',
+                    'description' => 'Who gets real values now, of which columns, and how often each read them in the last 30 days (null: the '
+                        . 'request log does not tell). `kind` and `id` are those PATCH system/data_masking/callers takes, so one call can '
+                        . 'change all of them. `still_open`: what the check says once all of them and new keys get masked values; null when it is met then.',
+                    'operationId' => 'get' . $capitalized . 'SecurityBaselineReaders',
+                    'parameters' => [
+                        $idParam,
+                        [
+                            'name' => 'control',
+                            'description' => 'The check: masking.mode, access.ai, access.roles_restricted, access.admins_all or access.grant_expiry, as far as the baseline has it.',
+                            'schema' => ['type' => 'string'],
+                            'in' => 'query',
+                            'required' => true,
+                        ],
+                    ],
+                    'responses' => $ok,
+                ],
+                'post' => [
+                    'summary' => 'The same list, with what one planned change would leave open.',
+                    'description' => 'As the GET, but `still_open` is what the check says once exactly `change` is stored; null when it is met then. Nothing is stored.',
+                    'operationId' => 'check' . $capitalized . 'SecurityBaselineReaders',
+                    'parameters' => [$idParam],
+                    'requestBody' => ['required' => true, 'content' => ['application/json' => ['schema' => ['type' => 'object', 'required' => ['control', 'change'], 'properties' => [
+                        'control' => ['type' => 'string', 'description' => 'The check, as for the GET.'],
+                        'change' => ['type' => 'object', 'description' => 'The body of PATCH system/data_masking/callers.'],
+                    ]]]]],
+                    'responses' => $ok,
+                ],
+            ],
             $path . '/{id}/report' => [
                 'get' => [
                     'summary' => 'Evidence report: controls, masking inventory, access summary, 90 days of masking activity.',
-                    'description' => 'Contains no data values. CSV has one row per control, each with the frameworks '
+                    'description' => 'Contains no data values. `incomplete` names the parts that could not be read; empty: the report is complete. CSV has one row per control, each with the frameworks '
                         . 'the baseline maps to and the disclaimer (a baseline is not a certification).',
                     'operationId' => 'get' . $capitalized . 'SecurityBaselineReport',
                     'parameters' => [
@@ -265,6 +362,12 @@ class SecurityBaseline extends BaseRestResource
                             'name' => 'format',
                             'description' => 'csv: always text/csv as a file attachment, whatever the Accept header says.',
                             'schema' => ['type' => 'string', 'enum' => ['json', 'csv']],
+                            'in' => 'query',
+                        ],
+                        [
+                            'name' => 'service',
+                            'description' => 'Name of one database service: inventory, readers, reads and activity of it only. Controls and settings are those of the instance.',
+                            'schema' => ['type' => 'string'],
                             'in' => 'query',
                         ],
                         [

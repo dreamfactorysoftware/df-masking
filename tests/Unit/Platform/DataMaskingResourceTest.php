@@ -7,6 +7,7 @@ use DreamFactory\Core\Masking\Resources\DataMasking;
 use DreamFactory\Core\Masking\Support\Settings;
 use DreamFactory\Core\Masking\Support\Tables;
 use DreamFactory\Core\Masking\Tests\TestCase;
+use DreamFactory\Core\Masking\Support\RuleFeatures;
 use Illuminate\Support\Facades\Schema;
 
 /**
@@ -47,9 +48,11 @@ final class DataMaskingResourceTest extends TestCase
     {
         [$status, $body] = $this->call('GET', '');
         $this->assertSame(200, $status);
-        $this->assertSame(['mode', 'scan', 'counts', 'you', 'coverage'], array_keys($body));
-        $this->assertSame('off', $body['mode']);
-        $this->assertSame(['can_grant' => true, 'sees_real_values' => false, 'grant_expires_at' => null], $body['you']);
+        $this->assertSame(['mode', 'features', 'class_groups', 'defaults', 'scan', 'counts', 'groups', 'groups_by_service', 'you', 'coverage'], array_keys($body));
+        $this->assertSame([...['undecide', 'check_codes', 'decide_many', 'rule_preview', 'reason', 'role_enforce', 'exception_origin', 'checked', 'rule_why', 'baseline_chosen', 'report_reads', 'reason_needed', 'callers', 'column_formats', 'stand_in_numbers', 'mcp_masked_fields', 'report_people', 'caller_columns', 'callers_preview', 'caller_decides', 'defaults_question', 'columns_by_caller', 'report_service', 'report_not_known', 'preview_scripts', 'preview_also', 'activity_undo', 'suggestions', 'scan_tables', 'column_why', 'report_incomplete', 'finding_readers', 'rehearsal', 'column_json', 'activity_actions', 'column_alike', 'class_groups', 'rehearsal_can_read', 'column_groups', 'column_matches', 'reader_changes', 'callers_waiting', 'callers_to_check', 'callers_tests', 'readers_change', 'column_new_keys', 'format_chosen', 'column_nothing'], ...RuleFeatures::all()], $body['features']);
+        $this->assertSame('on', $body['mode'], 'without keys, new ones start masked');
+        $this->assertFalse($body['defaults']['ask'], 'nothing has been scanned');
+        $this->assertSame(['can_grant' => true, 'sees_real_values' => true, 'grant_expires_at' => null], $body['you']);
         $this->assertSame(['status', 'progress', 'finished_at', 'columns', 'last_status', 'failed', 'unknown'], array_keys($body['scan']));
         $this->assertNull($body['scan']['last_status']);
         $this->assertFalse($body['scan']['unknown']);
@@ -61,7 +64,7 @@ final class DataMaskingResourceTest extends TestCase
 
         [$status, $body] = $this->call('GET', 'access');
         $this->assertSame(200, $status);
-        $this->assertSame('none', $body['admins']['mode']);
+        $this->assertSame('all', $body['admins']['mode']);
 
         [$status, $body] = $this->call('GET', 'rule/builtin');
         $this->assertSame(200, $status);
@@ -69,14 +72,14 @@ final class DataMaskingResourceTest extends TestCase
 
         [$status, $body] = $this->call('GET', 'activity', [], ['limit' => '5']);
         $this->assertSame(200, $status);
-        $this->assertSame(['resource' => [], 'has_more' => false], $body);
+        $this->assertSame([['New keys and AI signed in as an administrator get masked values from the start'], false], [array_column($body['resource'], 'text'), $body['has_more']]);
 
         [$status] = $this->call('PATCH', '', ['mode' => 'preview']);
         $this->assertSame(200, $status);
         [, $body] = $this->call('GET', '');
         $this->assertSame('preview', $body['mode']);
         [, $body] = $this->call('GET', 'activity');
-        $this->assertSame('Masking set to Preview', $body['resource'][0]['text']);
+        $this->assertSame('New keys get real values', $body['resource'][0]['text']);
 
         // PUT is an alias of PATCH
         [$status, $body] = $this->call('PUT', 'mask', ['resource' => [['class' => 'email', 'format' => 'redact']]]);
@@ -164,6 +167,7 @@ final class DataMaskingResourceTest extends TestCase
     /** No mode On before the first completed scan. */
     public function testModeOnNeedsACompletedScan(): void
     {
+        $this->db()->table('app')->insert(['name' => 'dashboard', 'role_id' => 3, 'is_active' => true]);
         [$status, $body] = $this->call('PATCH', '', ['mode' => 'on']);
         $this->assertSame(409, $status);
         $this->assertSame('Scan your databases before turning masking on.', $body['error']['message']);
@@ -274,6 +278,22 @@ final class DataMaskingResourceTest extends TestCase
         foreach ([1, 2, 3] as $i) {
             $this->assertArrayNotHasKey('title', $list['resource'][$i], 'admin rules, and baseline rules the definition no longer has, have none');
         }
+    }
+
+    /** The description of the API names every value a single column can be sent with. */
+    public function testWhatASingleColumnCanBe(): void
+    {
+        $paths = (new \ReflectionMethod(DataMasking::class, 'getApiDocPaths'))->invoke(new DataMasking());
+        $patch = json_encode(array_column($paths, 'patch'));
+        $body = array_values(array_filter(array_column($paths, 'patch'), static fn (array $op): bool => isset($op['requestBody']['content']['application/json']['schema']['properties']['new_keys_columns'])));
+        $this->assertCount(1, $body, $patch);
+        $of = $body[0]['requestBody']['content']['application/json']['schema']['properties'];
+        foreach ([$of['new_keys_columns'], $of['changes']['items']['properties']['columns']] as $columns) {
+            $this->assertSame(['masked', 'held', 'real'], $columns['items']['properties']['values']['enum']);
+            $this->assertArrayHasKey('format', $columns['items']['properties']);
+        }
+        $this->assertSame(['masked', 'real'], $of['column']['properties']['values']['enum'], 'for everybody at once a column is masked or real');
+        $this->assertArrayHasKey('who', $of['changes']['items']['properties']);
     }
 
     public function testNotMigratedYieldsA503(): void

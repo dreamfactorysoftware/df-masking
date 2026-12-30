@@ -9,7 +9,8 @@ use DreamFactory\Core\Masking\Support\Catalog;
  * Turns one engine verdict into what df-masking stores and serves for a column:
  *
  *   verdict  enforce|review|clear  ->  masked|review|clear
- *   evidence {total, threshold_mask, threshold_review, lines:[{points,kind,text}], shapes:[[shape,pct],...]}
+ *   evidence {total, threshold_mask, threshold_review, lines:[{points,kind,text}], shapes:[[shape,pct],...],
+ *             unchecked?: why the values of a clear column could not be checked}
  *
  * Lines are the engine's "why" lines humanized for the admin UI's evidence ledger
  * ("+75 values 256/256 (100%) pass ssn_us.dashed (strong)" -> [75, values, "256 of 256 values are
@@ -27,6 +28,11 @@ final class Evidence
     public const KIND_CONTEXT = 'context';
     public const KIND_TEXT = 'text';
     public const KIND_PENALTY = 'penalty';
+
+    /** Why the values of a column were not checked (evidence.unchecked). */
+    public const KEY_COLUMN = 'key_column';
+    public const NO_VALUES = 'no_values';
+    public const FEW_VALUES = 'few_values';
 
     /** Lines kept for clear columns (the UI shows a short explanation only). */
     private const CLEAR_LINES = 2;
@@ -58,6 +64,12 @@ final class Evidence
         'card.luhn_iin' => 'pass the card checksum',
         'card.shape' => 'look like card numbers',
         'card.already_masked' => 'are already-masked card numbers',
+        'card.last4' => 'are four digits',
+        'account.last4' => 'are four digits',
+        'national_id.last4' => 'are four digits',
+        'tax_id.last4' => 'are four digits',
+        'passport.last4' => 'are four digits',
+        'dl.last4' => 'are four digits',
         'cvv.digits' => 'look like card security codes',
         'passport.shape' => 'look like passport numbers',
         'dl.shape' => "look like driver's license numbers",
@@ -116,6 +128,9 @@ final class Evidence
             'lines' => self::lines($v['evidence']['why'] ?? [], $verdict),
             'shapes' => $verdict === 'clear' ? [] : self::shapes($v['evidence']['shapes'] ?? []),
         ];
+        if ($verdict === 'clear' && ($why = self::unchecked($v['evidence'], $nameOnly, (int) $sc['value']['min_non_null'])) !== null) {
+            $evidence['unchecked'] = $why;
+        }
         if ($nameOnly) {
             $evidence['lines'][] = self::line(0, self::KIND_CONTEXT, 'Classified from the column name only; values were not sampled');
             $evidence['name_only'] = true;
@@ -127,6 +142,22 @@ final class Evidence
             'score' => max(0, min(100, (int) ($v['confidence'] ?? $total))),
             'evidence' => $evidence,
         ];
+    }
+
+    /**
+     * Why the scan could not look at the values of a column, null when it did. "Nothing found" is
+     * a result only without it.
+     */
+    private static function unchecked(array $engineEvidence, bool $nameOnly, int $enough): ?string
+    {
+        $values = $nameOnly ? 0 : (int) ($engineEvidence['sample']['non_null'] ?? 0);
+
+        return match (true) {
+            ($engineEvidence['type']['gate'] ?? null) === 'surrogate' => self::KEY_COLUMN,
+            $values === 0 => self::NO_VALUES,
+            $values < $enough => self::FEW_VALUES,
+            default => null,
+        };
     }
 
     /**
@@ -164,8 +195,13 @@ final class Evidence
             return null;
         }
         if (preg_match("/^([+-]\\d+) name '(.*?)' -> .*?(strong|weak) phrase/", $why, $m)) {
-            $promoted = str_contains($why, 'promoted by person_table');
-            return [(int) $m[1], self::KIND_NAME, sprintf('Column name "%s"%s', $m[2], $promoted ? ' in a person table' : '')];
+            $context = match (true) {
+                str_contains($why, 'promoted by person_table') => ' in a person table',
+                str_contains($why, ' by health_') => ' next to other health data',
+                str_contains($why, ' for the last digits') => ' says the last four digits',
+                default => '',
+            };
+            return [(int) $m[1], self::KIND_NAME, sprintf('Column name "%s"%s', $m[2], $context)];
         }
         if (preg_match("/^([+-]\\d+) name '(.*?)' -> /", $why, $m)) {
             return [(int) $m[1], self::KIND_NAME, sprintf('Column name "%s" matches no class', $m[2])];
@@ -194,7 +230,7 @@ final class Evidence
             return [(int) $m[1], self::KIND_TEXT, sprintf('Possible personal data inside the text in %s rows', $m[2])];
         }
         if (preg_match('/^\. type surrogate key/', $why)) {
-            return [0, self::KIND_CONTEXT, 'Key column, never classified'];
+            return [0, self::KIND_CONTEXT, 'Key column, only its name was looked at'];
         }
         if (preg_match('/^\. sample only (\d+) non-null/', $why, $m)) {
             return [0, self::KIND_CONTEXT, sprintf('Only %s non-null values sampled', $m[1])];

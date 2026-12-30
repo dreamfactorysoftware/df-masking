@@ -63,12 +63,33 @@ final class ColumnWireTest extends TestCase
             'verdict' => 'masked',
             'class' => 'email',
             'tier' => 'identity',
+            'group' => null,
             'source' => 'detected',
             'decided_by' => null,
             'decided_at' => null,
+            'made_by' => null,
+            'reason' => null,
+            'reason_needed' => true,
+            'checked' => true,
+            'unchecked_reason' => null,
+            'why' => ['code' => 'email', 'text' => 'looks like an email address', 'by' => 'name'],
             'confidence' => 100,
             'example' => 'EMAIL_1a2b3c4d',
             'format' => 'token',
+            'own_format' => null,
+            'format_from' => 'default',
+            'format_by' => null,
+            'format_at' => null,
+            'formats' => $wire['formats'],
+            'json_type' => 'text',
+            'key' => null,
+            'alike' => null,
+            'matches' => null,
+            'linked' => null,
+            'dates' => null,
+            'gets' => ['real' => 0, 'total' => 0, 'new_keys' => 'real'],
+            'suggestions' => [],
+            'stands' => 'personal',
             'evidence' => [
                 'total' => 145,
                 'threshold_mask' => 70,
@@ -77,6 +98,8 @@ final class ColumnWireTest extends TestCase
                 'shapes' => [['a+@a+.a+', 60]],
             ],
         ], $wire);
+        $this->assertSame(['token', 'initial', 'redact', 'null'], array_column($wire['formats'], 'format'));
+        $this->assertSame(['format' => 'token', 'label' => 'Token', 'example' => 'EMAIL_1a2b3c4d', 'json_type' => 'text', 'json' => 'EMAIL_1a2b3c4d'], $wire['formats'][0]);
     }
 
     public function testExampleFollowsTheCurrentFormat(): void

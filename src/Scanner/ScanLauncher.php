@@ -92,6 +92,9 @@ final class ScanLauncher
                 return null;
             }
             $info = Services::covered($service)[0];
+            if (!self::wasAskedFor() && Services::isCostBearing('', (string) $info['type'], (int) $info['id'])) {
+                return null; // nobody has asked for a scan yet: databases that cost with every query wait for it
+            }
             $seconds ??= self::DEFAULT_THROTTLE_SECONDS;
             $now = self::clock();
             $due = $now;
@@ -121,6 +124,12 @@ final class ScanLauncher
     public static function autoScansAllowed(): bool
     {
         return Settings::has(Settings::FIRST_SCAN_AT) || Settings::mode() !== 'off' || ScanHistory::anyScanFinished();
+    }
+
+    /** Whether somebody had something scanned, or chose a mode. New instances start with one nobody chose (FirstDefaults). */
+    private static function wasAskedFor(): bool
+    {
+        return Settings::has(Settings::FIRST_SCAN_AT) || Settings::mode() === 'preview' || ScanHistory::anyScanFinished();
     }
 
     /**

@@ -38,8 +38,13 @@ final class PciDss
                     'refs' => ['PCI DSS 12.5.2'],
                 ],
                 [
+                    'id' => Checks::MASKING_UNDECIDED,
+                    'title' => 'Every column is recognized or decided',
+                    'refs' => ['PCI DSS 12.5.2'],
+                ],
+                [
                     'id' => Checks::MASKING_CLASSES,
-                    'title' => 'No card data marked not sensitive',
+                    'title' => 'No card data marked not personal',
                     'refs' => ['PCI DSS 3.4.1'],
                 ],
                 [
@@ -93,6 +98,7 @@ final class PciDss
                     'id' => Checks::PLATFORM_AUDIT,
                     'title' => 'Reads from every SQL database are logged',
                     'refs' => ['PCI DSS 10.2.1', 'PCI DSS 10.2.1.1'],
+                    'params' => ['min_days' => 365],
                 ],
                 [
                     'id' => Checks::PLATFORM_LOG_RETENTION,

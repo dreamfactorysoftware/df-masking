@@ -93,7 +93,7 @@ final class PlannerTest extends TestCase
         )));
         $on = Planner::plan(BaselineRegistry::get('gdpr'), $preview, true);
         $this->assertSame(['type' => 'mode', 'to' => 'on'], $on[0]['op']);
-        $this->assertSame('Turn masking on (now Preview).', $on[0]['text']);
+        $this->assertSame('Turn masking on (new keys get real values now).', $on[0]['text']);
         $this->assertSame('Turn masking on.', Planner::plan(BaselineRegistry::get('gdpr'), self::state(), true)[0]['text']);
         $this->assertSame([], Planner::plan(BaselineRegistry::get('gdpr'), self::state(['mode' => 'on']), true));
     }

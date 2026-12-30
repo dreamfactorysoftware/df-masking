@@ -5,6 +5,7 @@ namespace DreamFactory\Core\Masking\Resources\Handlers;
 use DreamFactory\Core\Exceptions\BadRequestException;
 use DreamFactory\Core\Exceptions\NotFoundException;
 use DreamFactory\Core\Masking\Baselines\BaselineRegistry;
+use DreamFactory\Core\Masking\Scanner\ScanVerdict;
 use DreamFactory\Core\Masking\Support\Activity;
 use DreamFactory\Core\Masking\Support\Caller;
 use DreamFactory\Core\Masking\Support\Catalog;
@@ -300,6 +301,77 @@ final class RuleHandler
         return $n;
     }
 
+    /** Columns a preview names; `matches` and `new` count all of them. */
+    private const PREVIEW_COLUMNS = 200;
+
+    /**
+     * The stored columns a rule would match, for a rule that is not stored yet.
+     *
+     * @param list<array>|null $stored read with the first name rule, for the next ones
+     * @return array{matches:?int,new:?int,columns:list<array{id:string,verdict:string,class:?string,new:bool}>}
+     */
+    public static function preview(string $match, string $pattern, ?array &$stored = null): array
+    {
+        if ($match !== 'name') {
+            return ['matches' => null, 'new' => null, 'columns' => []];
+        }
+        $compiled = RulePattern::compile($pattern);
+        $matches = $new = 0;
+        $columns = [];
+        foreach ($stored ??= self::storedColumns() as $c) {
+            if (!RulePattern::matches($compiled, $c['column'])) {
+                continue;
+            }
+            $isNew = !$c['admin'] && $c['verdict'] !== 'masked';
+            $matches++;
+            $new += $isNew ? 1 : 0;
+            if (count($columns) < self::PREVIEW_COLUMNS) {
+                $columns[] = ['id' => $c['id'], 'verdict' => $c['verdict'], 'class' => $c['class'], 'new' => $isNew];
+            }
+        }
+
+        return ['matches' => $matches, 'new' => $new, 'columns' => $columns];
+    }
+
+    /** Key columns similarKeys() names. */
+    private const SIMILAR_KEYS = 20;
+
+    /**
+     * Key columns that may hold what a name rule looks for, for a rule that matches no name: the
+     * rule would match with "number" in place of "id" (patient_id, patient_number), or the scan
+     * gave the column the class of the rule and they share a word (member_id, insurance_member_id).
+     *
+     * @param list<array> $columns as storedColumns() returns them
+     * @return list<string> column ids
+     */
+    public static function similarKeys(string $pattern, string $class, array $columns): array
+    {
+        $compiled = RulePattern::compile($pattern);
+        $out = [];
+        foreach ($columns as $c) {
+            if (preg_match('/^(.+?)(_?)id$/i', $c['column'], $m) !== 1 || !ScanVerdict::isKey($c['evidence'])) {
+                continue;
+            }
+            $similar = false;
+            foreach (['number', 'num', 'nbr', 'no'] as $ending) {
+                $similar = $similar || RulePattern::matches($compiled, $m[1] . $m[2] . $ending);
+            }
+            if (!$similar && $c['class'] === $class) {
+                foreach (preg_split('/[^a-z]+/', strtolower($m[1])) as $word) {
+                    $similar = $similar || (strlen($word) > 3 && stripos($pattern, $word) !== false);
+                }
+            }
+            if ($similar) {
+                $out[] = $c['id'];
+                if (count($out) === self::SIMILAR_KEYS) {
+                    break;
+                }
+            }
+        }
+
+        return $out;
+    }
+
     /**
      * The scanner writes "<needle>: N of M values match", or "Also matches: <needle>: ..." when a
      * stricter class won; both are columns the rule matched. The count suffix is checked exactly,
@@ -319,7 +391,7 @@ final class RuleHandler
     }
 
     /**
-     * @return list<array{id:string,service_id:int,table:string,column:string,db_type:string,evidence:?string}>
+     * @return list<array{id:string,service_id:int,table:string,column:string,db_type:string,evidence:?string,verdict:string,class:?string,admin:bool}>
      */
     private static function storedColumns(): array
     {
@@ -334,7 +406,7 @@ final class RuleHandler
         $rows = DB::table(Tables::COLUMN)
             ->whereIn('service_id', array_keys($names))
             ->orderBy('service_id')->orderBy('table_name')->orderBy('ordinal')->orderBy('id')
-            ->get(['service_id', 'table_name', 'column_name', 'db_type', 'evidence']);
+            ->get(['service_id', 'table_name', 'column_name', 'db_type', 'evidence', 'verdict', 'class', 'source']);
         foreach ($rows as $row) {
             $sid = (int)$row->service_id;
             $out[] = [
@@ -344,6 +416,9 @@ final class RuleHandler
                 'column' => (string)$row->column_name,
                 'db_type' => strtolower((string)$row->db_type),
                 'evidence' => $row->evidence === null ? null : (string)$row->evidence,
+                'verdict' => (string)$row->verdict,
+                'class' => $row->verdict === 'clear' ? null : $row->class,
+                'admin' => $row->source === 'admin',
             ];
         }
 

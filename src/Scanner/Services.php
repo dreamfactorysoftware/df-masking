@@ -13,7 +13,10 @@ use DreamFactory\Core\Masking\Support\Coverage;
 final class Services
 {
     /** Driver names of warehouses that bill per query: never sampled unless explicitly requested. */
-    public const COST_BEARING_DRIVERS = ['snowflake', 'databricks', 'trino', 'dremio', 'bigquery'];
+    public const COST_BEARING_DRIVERS = ['snowflake', 'databricks', 'trino', 'dremio', 'bigquery', 'athena', 'synapse', 'aws_redshift_db'];
+
+    /** df-system's list of what is charged per use; it also knows such databases by their host. */
+    private const CHARGED = 'DreamFactory\\Core\\System\\Components\\ChargedApis';
 
     private function __construct()
     {
@@ -46,10 +49,15 @@ final class Services
     }
 
     /** True when sampling this service costs the customer compute (cloud warehouses). */
-    public static function isCostBearing(string $driver, string $type): bool
+    public static function isCostBearing(string $driver, string $type, int $id = 0): bool
     {
-        return in_array(strtolower($driver), self::COST_BEARING_DRIVERS, true)
-            || in_array(strtolower($type), self::COST_BEARING_DRIVERS, true);
+        if (in_array(strtolower($driver), self::COST_BEARING_DRIVERS, true)
+            || in_array(strtolower($type), self::COST_BEARING_DRIVERS, true)) {
+            return true;
+        }
+
+        return $id > 0 && class_exists('ServiceManager') && class_exists(self::CHARGED)
+            && isset((self::CHARGED)::among([(object) ['id' => $id, 'type' => $type]])[$id]);
     }
 
     /**
@@ -62,26 +70,50 @@ final class Services
      */
     public static function isMissingSqliteFile(object $service): bool
     {
+        $file = self::sqliteFile($service);
+
+        return $file !== null && !file_exists($file);
+    }
+
+    /**
+     * True when $service is a SQLite service whose database file does not exist yet or holds
+     * nothing (0 bytes: SQLite writes a header page with the first table). Such a database has
+     * no tables, which is known without connecting to it. A name that still holds a lookup
+     * ("{...}") says nothing about the file, so it answers false.
+     */
+    public static function isEmptySqliteFile(object $service): bool
+    {
+        $file = self::sqliteFile($service);
+        if ($file === null || str_contains($file, '{')) {
+            return false;
+        }
+
+        return !file_exists($file) || (is_file($file) && @filesize($file) === 0);
+    }
+
+    /** Path of a SQLite service's database file; null for other services and in-memory databases. */
+    private static function sqliteFile(object $service): ?string
+    {
         // Read the service configuration, never the connection: DreamFactory opens the PDO
         // connection (and so creates the file) as soon as the connection is asked for.
         if (!method_exists($service, 'getConfig')) {
-            return false;
+            return null;
         }
         try {
             // DreamFactory's getConfig() returns [] (not the default) when a service has no config.
             $driver = $service->getConfig('driver');
             if (!is_string($driver) || strtolower($driver) !== 'sqlite') {
-                return false;
+                return null;
             }
             $file = $service->getConfig('database');
         } catch (\Throwable $e) {
-            return false;
+            return null;
         }
         if (!is_string($file)) {
-            return false;
+            return null;
         }
         if ($file === '' || $file === ':memory:' || str_starts_with($file, 'file:')) {
-            return false;
+            return null;
         }
         // Same resolution as DreamFactory's SQLite connector: a bare file name lives in df.db.sqlite_storage.
         if (!str_contains($file, DIRECTORY_SEPARATOR)) {
@@ -92,7 +124,7 @@ final class Services
         }
         clearstatcache(true, $file);
 
-        return !file_exists($file);
+        return $file;
     }
 
     /** Drops memoized coverage (tests, long-running processes). */

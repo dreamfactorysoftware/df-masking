@@ -2,10 +2,13 @@
 
 namespace DreamFactory\Core\Masking\Scanner;
 
+use DreamFactory\Core\Masking\Support\Activity;
+use DreamFactory\Core\Masking\Support\Caller;
 use DreamFactory\Core\Masking\Support\ScanHistory;
 use DreamFactory\Core\Masking\Support\Tables;
 use DreamFactory\Core\Masking\Support\Time;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * dm_scan bookkeeping: one row per scan with status running|done|failed, progress, column
@@ -44,8 +47,40 @@ final class ScanState
             'triggered_by' => $triggeredBy === null ? null : mb_substr($triggeredBy, 0, 255),
             'created_at' => $now,
             'updated_at' => $now,
-        ] + ScanHistory::scopeFor($serviceId));
+        ] + ScanHistory::scopeFor($serviceId) + self::person($triggeredBy));
         return new self((int) $id);
+    }
+
+    /** The user behind a label a person's request gave. Automatic scans and the command line have none. */
+    private static function person(?string $triggeredBy): array
+    {
+        if ($triggeredBy === null || $triggeredBy === Activity::SYSTEM || $triggeredBy === Activity::CONSOLE
+            || !Schema::hasColumn(Tables::SCAN, 'triggered_by_id')) {
+            return [];
+        }
+
+        return ['triggered_by_id' => Caller::current()->userId()];
+    }
+
+    /**
+     * Who a scan's activity belongs to: the person (or the command line) that started it, System
+     * when nobody did. Without an id: the latest finished scan.
+     *
+     * @return array{0:string,1:?int} label and user id
+     */
+    public static function starter(?int $id = null): array
+    {
+        try {
+            $row = $id !== null
+                ? self::find($id)
+                : DB::table(Tables::SCAN)->where('status', self::DONE)->orderByDesc('id')->first();
+        } catch (\Throwable $e) {
+            $row = null;
+        }
+        $label = trim((string) ($row->triggered_by ?? ''));
+        $userId = $row->triggered_by_id ?? null;
+
+        return [$label !== '' ? $label : Activity::SYSTEM, $userId === null ? null : (int) $userId];
     }
 
     public static function find(int $id): ?object

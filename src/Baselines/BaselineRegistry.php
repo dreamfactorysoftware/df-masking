@@ -15,7 +15,7 @@ use DreamFactory\Core\Masking\Baselines\Definitions\Soc2;
  *
  * A baseline definition:
  *   id, name, vertical, frameworks[], summary,
- *   protected_classes[]  - classes masking.classes guards against "not sensitive" overrides
+ *   protected_classes[]  - classes masking.classes guards against "not personal" overrides
  *   controls[]           - {id, title, refs[], params?} for checks (see Checks), or
  *                          {id: "manual.*", title, refs[], detail} for hand-checked items
  *   apply                - {ai, admins_mode_max, grant_max_hours, role_scope|null,

@@ -75,14 +75,15 @@ final class RequestGuard
 
     /**
      * @param array<string,mixed> $params request parameters (DreamFactory option names)
-     * @return array{params:array<string,mixed>,dropped:list<string>,changed:bool}
+     * @return array{params:array<string,mixed>,dropped:list<string>,compared:list<string>,changed:bool}
      */
     public function guardRead(array $params): array
     {
         $dropped = [];
+        $compared = [];
         $changed = false;
         if ($this->hidden === [] && !$this->filters->guardsAnything()) {
-            return ['params' => $params, 'dropped' => [], 'changed' => false];
+            return ['params' => $params, 'dropped' => [], 'compared' => [], 'changed' => false];
         }
 
         foreach (['filter', 'having'] as $key) {
@@ -91,6 +92,7 @@ final class RequestGuard
             }
             $value = $params[$key];
             if (is_string($value)) {
+                array_push($compared, ...$this->filters->compared($value));
                 $r = $this->filters->forRead($value);
                 if ($r['changed']) {
                     $changed = true;
@@ -143,7 +145,7 @@ final class RequestGuard
             }
         }
 
-        return ['params' => $params, 'dropped' => array_values(array_unique($dropped)), 'changed' => $changed];
+        return ['params' => $params, 'dropped' => array_values(array_unique($dropped)), 'compared' => array_values(array_unique($compared)), 'changed' => $changed];
     }
 
     /**

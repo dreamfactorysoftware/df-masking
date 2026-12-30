@@ -1,14 +1,14 @@
 {
   "format": 1,
   "pack": "dreamfactory.core",
-  "version": "2026.11.1",
+  "version": "2026.12.4",
   "notice": "Token lists derived in part from the Microsoft SQL data-classification policy (MIT) and the PostgreSQL Anonymizer identifier dictionary (PostgreSQL License); name lexicons hand-assembled from public-domain census/registry frequency lists.",
   "lexicons": { "given_names": "lexicon/given_names.txt", "surnames": "lexicon/surnames.txt" },
 
   "normalizer": {
     "fold_extra": { "ß": "ss", "ẞ": "ss", "æ": "ae", "œ": "oe", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ı": "i" },
     "strip_prefixes": ["tbl", "tb", "col", "fld", "dim", "fact", "stg", "src", "tmp", "vw"],
-    "compounds": ["ipv4", "ipv6", "e164", "md5", "sha1", "sha256", "sha512", "base64", "x509", "oauth2", "2fa", "icd10"],
+    "compounds": ["ipv4", "ipv6", "e164", "md5", "sha1", "sha256", "sha512", "base64", "x509", "oauth2", "2fa", "icd10", "last4", "lastfour", "ssn4", "ssnlast4", "tinlast4", "taxidlast4", "cardlast4", "cclast4", "acctlast4", "accountlast4"],
     "abbreviations": {
       "fname": ["first", "name"], "lname": ["last", "name"], "mname": ["middle", "name"], "fullname": ["full", "name"],
       "dob": ["birth", "date"], "bday": ["birth", "date"], "geb": ["birth"], "yob": ["birth", "year"],
@@ -18,24 +18,42 @@
       "no": ["number"], "nr": ["number"], "nbr": ["number"], "num": ["number"], "nro": ["number"], "nmbr": ["number"],
       "licence": ["license"], "ccn": ["card", "number"], "ccnum": ["card", "number"],       "ipaddress": ["ip", "address"], "ipaddr": ["ip", "address"], "macaddress": ["mac", "address"], "emailaddress": ["email", "address"],
       "lat": ["latitude"], "lng": ["longitude"], "lon": ["longitude"],
-      "socsec": ["social", "security"], "ssnum": ["ssn"], "expdate": ["exp", "date"], "nm": ["name"], "frst": ["first"], "lst": ["last"], "phn": ["phone"], "eml": ["email"], "mbl": ["mobile"], "bdate": ["birth", "date"], "pstl": ["postal"], "cd": ["code"]
+      "socsec": ["social", "security"], "ssnum": ["ssn"], "expdate": ["exp", "date"], "nm": ["name"], "frst": ["first"], "lst": ["last"], "phn": ["phone"], "eml": ["email"], "mbl": ["mobile"], "bdate": ["birth", "date"], "pstl": ["postal"], "cd": ["code"],
+      "lastfour": ["last4"], "ssn4": ["ssn", "last4"], "ssnlast4": ["ssn", "last4"], "tinlast4": ["tin", "last4"], "taxidlast4": ["tax", "id", "last4"], "cardlast4": ["card", "last4"], "cclast4": ["cc", "last4"], "acctlast4": ["account", "last4"], "accountlast4": ["account", "last4"]
     },
     "protected_words": ["passenger", "passport", "bypass", "compass", "passage", "passive", "statement", "scorecard", "discard", "syntax", "mileage", "usage", "message", "language", "average", "percentage", "timezone", "username", "password", "postage", "homage", "teenage", "footage", "voltage", "vintage", "leakage", "dosage", "storage", "village", "manager", "headline", "keyword", "keynote", "nameplate", "namespace", "surname", "birthday", "pinpoint", "address", "telephone", "postcode", "zipcode", "agent", "agenda", "pagename"],
     "segment": {
       "min_token_len": 6,
       "min_piece_len": 4,
-      "short_pieces": ["zip", "dob", "ssn", "tax", "fax", "pin", "tel", "pwd", "cvv", "cvc", "dni", "nie", "nir", "iban", "geo", "gps", "sex", "of", "de", "di", "cc", "ip", "id"],
+      "short_pieces": ["lab", "zip", "dob", "ssn", "tax", "fax", "pin", "tel", "pwd", "cvv", "cvc", "dni", "nie", "nir", "iban", "geo", "gps", "sex", "of", "de", "di", "cc", "ip", "id"],
       "extra_vocab": ["credit", "card", "number", "first", "last", "middle", "full", "name", "birth", "date", "zip", "code", "postal", "street", "address", "adres", "adresse", "phone", "user", "login", "file", "host", "product", "company", "account", "holder", "expiration", "expiry", "security", "social", "local", "display", "email", "mail", "type", "home", "work", "mobile", "cell", "contact", "line", "billing", "shipping", "mailing", "customer", "client", "employee", "patient", "member", "person", "given", "family", "maiden", "nick", "screen", "secret", "token", "access", "refresh", "private", "public", "license", "driver", "passport", "national", "insurance", "income", "salary", "gender", "blood", "group", "medical", "record", "category", "country", "city", "state", "region", "province", "county", "latitude", "longitude", "place", "year", "month", "time", "stamp", "verified", "status", "count", "flag", "hash", "salt", "answer", "question", "recovery", "routing", "bank", "swift", "sort"]
     }
   },
 
   "context": {
+    "last_digits": {
+      "words": ["last4"],
+      "between": ["digit", "digits", "number", "char", "chars", "character", "characters", "of", "the", "de"],
+      "counted": ["hour", "hours", "day", "days", "week", "weeks", "wk", "wks", "month", "months", "mo", "mth", "mths", "quarter", "quarters", "qtr", "qtrs", "year", "years", "yr", "yrs", "period", "periods",
+                  "order", "orders", "transaction", "transactions", "trans", "txn", "txns", "payment", "payments", "statement", "statements", "invoice", "invoices", "purchase", "purchases", "visit", "visits", "login", "logins",
+                  "balance", "balances", "amount", "amounts", "amt", "total", "totals", "sum", "avg", "average", "return", "returns", "rate", "rates", "filing", "filings"],
+      "types": ["string", "text", "integer", "smallint", "bigint", "decimal"]
+    },
     "person_nouns": ["user", "customer", "client", "patient", "employee", "staff", "member", "person", "people", "contact", "applicant", "student", "subscriber", "guest", "passenger", "traveler", "traveller", "driver", "owner", "lead", "prospect", "beneficiary", "donor", "volunteer", "resident", "tenant", "candidate", "recipient", "player", "athlete", "author", "buyer", "shopper", "borrower", "insured", "policyholder", "claimant", "citizen", "voter", "teacher", "physician", "doctor", "nurse", "contractor", "spouse", "guardian", "visitor", "attendee", "learner", "pupil", "inmate", "cardholder", "accountholder", "holder", "individual", "recruit", "requester",
                      "cliente", "clienti", "clientes", "usuario", "usuarios", "empleado", "empleados", "paciente", "pacientes", "pazienti", "persona", "personas", "persone", "alumno", "alumnos", "kunde", "kunden", "benutzer", "nutzer", "mitarbeiter", "personne", "personnes", "utilisateur", "utilisateurs", "employe", "employes", "salarie", "salaries", "utente", "utenti", "dipendente", "dipendenti", "klant", "klanten", "gebruiker", "gebruikers", "medewerker", "medewerkers", "funcionario", "funcionarios", "pessoa", "pessoas", "kund", "kunder", "anvandare", "pracownik", "pracownicy", "uzytkownik", "uzytkownicy", "asiakas", "henkilo", "socio", "socios", "abonne", "patient", "patienten", "mieter", "inquilino", "huesped", "ospite", "studente", "studenti", "estudiante", "etudiant", "schuler"],
-    "modifiers": ["type", "count", "status", "verified", "flag", "enabled", "optin", "optout", "opt", "consent", "template", "format", "length", "valid", "validated", "provider", "preference", "preferences", "sent", "bounced", "bounce", "visibility", "changed", "updated", "expires", "expired", "required", "policy", "last", "mask", "masked", "prefix", "suffix", "domain", "country", "extension", "ext", "date", "time", "timestamp", "ts", "dt", "at", "on", "subscribed", "unsubscribed", "notification", "notifications", "frequency", "confirmed", "confirmation", "hint", "strength", "attempt", "attempts", "reset", "question", "uuid", "key", "hash", "token", "is", "has", "present", "exists", "known", "public", "visible", "hidden", "label", "description", "desc", "issued", "issuer", "issuing", "authority", "expiry", "expiration", "rule", "regex", "pattern", "field", "column"],
+    "modifiers": ["type", "count", "status", "verified", "flag", "enabled", "optin", "optout", "opt", "consent", "template", "format", "length", "valid", "validated", "provider", "preference", "preferences", "sent", "bounced", "bounce", "visibility", "changed", "updated", "expires", "expired", "required", "policy", "last", "last4", "mask", "masked", "prefix", "suffix", "domain", "country", "extension", "ext", "date", "time", "timestamp", "ts", "dt", "at", "on", "subscribed", "unsubscribed", "notification", "notifications", "frequency", "confirmed", "confirmation", "hint", "strength", "attempt", "attempts", "reset", "question", "uuid", "key", "hash", "token", "is", "has", "present", "exists", "known", "public", "visible", "hidden", "label", "description", "desc", "issued", "issuer", "issuing", "authority", "expiry", "expiration", "rule", "regex", "pattern", "field", "column"],
     "address_siblings": ["city", "town", "state", "province", "region", "zip", "postal", "postcode", "country", "county", "locality", "plz", "suburb", "ciudad", "ville", "citta", "stadt", "provincia", "cap", "cp"],
     "known_clear": [["city"], ["town"], ["state"], ["province"], ["country"], ["region"], ["continent"], ["county"], ["district"], ["locality"], ["company", "name"], ["product", "name"], ["team", "name"], ["created", "at"], ["updated", "at"], ["card", "type"], ["language"], ["currency"], ["timezone"], ["country", "code"], ["state", "code"], ["title"], ["category"], ["description"], ["status"]],
-    "date_roles": ["death", "died", "decease", "deceased", "start", "end", "begin", "finish", "hire", "hired", "created", "creation", "updated", "modified", "deleted", "inserted", "loaded", "loading", "expires", "expiry", "expiration", "issue", "issued", "publication", "published", "release", "released", "founded", "opened", "closed", "joined", "join", "registration", "registered", "order", "ship", "shipped", "delivery", "delivered", "due", "paid", "payment", "event", "game", "match", "season", "effective", "valid", "until", "from", "to", "last", "first", "next", "previous", "scheduled", "schedule", "reorder", "reordered", "expected", "low", "high", "admission", "discharge", "visit", "booking", "arrival", "departure", "transaction", "invoice", "sale", "purchase", "renewal", "termination", "signup", "login", "logout", "seen", "update", "change", "import", "export", "sync", "build", "version"],
+    "date_roles": ["death", "died", "decease", "deceased", "start", "end", "begin", "finish", "hire", "hired", "created", "creation", "updated", "modified", "deleted", "inserted", "loaded", "loading", "expires", "expiry", "expiration", "issue", "issued", "publication", "published", "release", "released", "founded", "opened", "closed", "joined", "join", "registration", "registered", "order", "ship", "shipped", "delivery", "delivered", "due", "paid", "payment", "event", "game", "match", "season", "effective", "valid", "until", "from", "to", "last", "last4", "first", "next", "previous", "scheduled", "schedule", "reorder", "reordered", "expected", "low", "high", "admission", "discharge", "visit", "booking", "arrival", "departure", "transaction", "invoice", "sale", "purchase", "renewal", "termination", "signup", "login", "logout", "seen", "update", "change", "import", "export", "sync", "build", "version"],
+    "health": {
+      "words": [["patient"], ["paciente"], ["diagnosis"], ["diagnoses"], ["icd"], ["icd10"], ["cpt", "code"], ["hcpcs"], ["medication"], ["medicine"], ["prescription"], ["drug"], ["clinical"], ["disease"], ["illness"], ["allergy"], ["surgery"], ["vaccination"], ["immunization"], ["immunisation"], ["blood", "type"], ["blood", "group"], ["blood", "pressure"], ["health", "record"], ["medical", "record"], ["medical", "history"], ["medical", "condition"], ["medical", "note"], ["medical", "notes"], ["medical", "procedure"], ["medical", "treatment"]],
+      "table_words": [["medical"], ["healthcare"], ["clinic"], ["hospital"], ["pharmacy"], ["physician"], ["doctor"], ["nurse"], ["dental"], ["dentist"], ["lab", "result"], ["lab", "test"], ["laboratory", "result"], ["laboratory", "test"]],
+      "claim_words": [["denial"], ["remark", "code"], ["adjustment", "reason"], ["service", "date"], ["date", "of", "service"], ["dos"], ["member", "id"], ["member", "number"], ["subscriber", "id"], ["subscriber", "number"], ["npi"], ["provider", "id"], ["place", "of", "service"], ["revenue", "code"]],
+      "claim_only_words": ["denial", "remark", "adjustment", "date", "dos", "npi", "place", "revenue"],
+      "claim_columns": 3,
+      "flag_words": ["is", "has", "needs", "requires", "required", "needed", "allowed", "flag", "enabled", "count", "total", "amount", "cost", "price", "fee", "charge", "tax", "deduction", "allowance", "discount", "budget"],
+      "plain_words": ["test", "exam", "examination", "screening", "scan", "imaging", "sample", "specimen", "culture", "biopsy", "pathology", "radiology", "lab", "laboratory", "blood", "urine", "stool", "glucose", "cholesterol", "pcr", "antigen", "antibody", "covid", "flu", "mri", "ct", "ecg", "ekg", "eeg", "ultrasound", "xray", "ray", "cancer", "heart", "cardiac", "skin", "kidney", "liver", "lung", "eye", "respiratory", "mental", "surgical", "acute", "chronic", "underlying", "existing", "known", "abnormal", "normal", "critical", "primary", "secondary", "principal", "main", "other", "current", "previous", "past", "prior", "new", "initial", "first", "last", "last4", "latest", "final", "preliminary", "planned", "performed", "ordered", "requested", "billed", "admission", "admitting", "discharge", "visit", "encounter", "inpatient", "outpatient", "emergency"]
+    },
     "created_tokens": ["created", "creation", "inserted", "registered", "registration", "signup", "joined", "updated", "modified"],
     "surrogate_types": ["id", "bigid", "smallid", "mediumid", "uuid"]
   },
@@ -48,7 +66,7 @@
   },
 
   "scoring": {
-    "name": { "strong": 70, "weak_promoted": 70, "weak_promoted_linked": 55, "strong_in_comment": 45, "weak": 15, "demoted_strong": 15 },
+    "name": { "strong": 70, "weak_promoted": 70, "weak_promoted_linked": 55, "weak_in_context": 45, "strong_in_comment": 45, "weak": 15, "demoted_strong": 15 },
     "value": { "bands_pct": [80, 60, 30], "strong": [75, 60, 40], "medium": [45, 35, 20], "weak": [20, 10, 0], "min_non_null": 5, "min_distinct_full": 8 },
     "contradiction": { "min_non_null": 20, "max_shape_pct": 9, "penalty": 40, "penalty_restricted_varied": 25 },
     "kind_contradiction": { "min_non_null": 20, "min_kind_pct": 90, "penalty": 40 },
@@ -108,13 +126,15 @@
     "card_number": {
       "tier": "restricted", "label": "Payment card number", "mask": "last4",
       "types": ["string", "text", "bigint", "decimal"], "min_size": 13, "shape": "digits_13_19",
+      "last_digits": { "points": "review" },
       "name": {
         "strong": [["card", "number"], ["credit", "card"], ["credit", "card", "number"], ["debit", "card"], ["debit", "card", "number"], ["cc", "number"], ["primary", "account", "number"], ["creditcard"], ["payment", "card"], ["card", "pan"],
                    ["tarjeta"], ["numero", "tarjeta"], ["numero", "de", "tarjeta"], ["tarjeta", "credito"], ["carte", "bancaire"], ["numero", "carte"], ["carte", "credit"], ["kartennummer"], ["kreditkarte"], ["kreditkartennummer"], ["carta", "di", "credito"], ["numero", "carta"], ["cartao"], ["numero", "cartao"], ["kaartnummer"], ["creditcardnummer"], ["kortnummer"]],
         "weak": [{ "seq": ["pan"], "promote_if": ["table_token:payment", "table_token:card", "sibling_class:card_expiry"] }, { "seq": ["card"], "promote_if": ["table_token:payment", "sibling_class:card_expiry"] }, { "seq": ["cc"], "promote_if": ["sibling_class:card_expiry", "table_token:payment"] }],
-        "negative": [["score", "card"], ["card", "type"], ["card", "brand"], ["card", "holder"], ["card", "token"], ["card", "fingerprint"], ["card", "bin"], ["sim", "card"], ["id", "card"], ["business", "card"], ["report", "card"], ["gift", "card", "type"], ["card", "red"], ["card", "yellow"], ["red", "card"], ["yellow", "card"], ["green", "card"], ["wild", "card"], ["sd", "card"], ["memory", "card"], ["loyalty", "card"], ["loyalty", "card", "number"], ["library", "card", "number"], ["membership", "card", "number"], ["gift", "card", "number"], ["member", "card", "number"], ["rewards", "card", "number"], ["library", "card"], ["card", "count"], ["card", "last", "4"], ["card", "last", "four"], ["card", "network"], ["card", "issuer"]]
+        "negative": [["score", "card"], ["card", "type"], ["card", "brand"], ["card", "holder"], ["card", "token"], ["card", "fingerprint"], ["card", "bin"], ["sim", "card"], ["id", "card"], ["business", "card"], ["report", "card"], ["gift", "card", "type"], ["card", "red"], ["card", "yellow"], ["red", "card"], ["yellow", "card"], ["green", "card"], ["wild", "card"], ["sd", "card"], ["memory", "card"], ["loyalty", "card"], ["loyalty", "card", "number"], ["library", "card", "number"], ["membership", "card", "number"], ["gift", "card", "number"], ["member", "card", "number"], ["rewards", "card", "number"], ["library", "card"], ["card", "count"], ["gift", "card", "last4"], ["card", "network"], ["card", "issuer"]]
       },
       "values": [
+        { "id": "card.last4", "strength": "weak", "discover": false, "only_if_tokens": ["last4"], "regex": "^(?:[*xX#•.][*xX#•. -]*)?\\d{4}$" },
         { "id": "card.luhn_iin", "strength": "strong", "discover": true, "normalize": "strip_dash_space", "prefilter": { "digits": [13, 19] }, "regex": "^\\d{13,19}$", "validator": "luhn_iin_not_test",
           "params": { "test_cards": ["4111111111111111", "4242424242424242", "4012888888881881", "4000056655665556", "5555555555554444", "5105105105105100", "2223003122003222", "378282246310005", "371449635398431", "6011111111111117", "6011000990139424", "3530111333300000", "3566002020360505", "30569309025904", "38520000023237", "6200000000000005"] } },
         { "id": "card.shape", "strength": "weak", "discover": false, "normalize": "strip_dash_space", "regex": "^\\d{13,19}$", "validator": "not_repeated_or_sequential" },
@@ -136,12 +156,14 @@
     "bank_account": {
       "tier": "restricted", "label": "Bank account number", "mask": "last4",
       "types": ["string", "text", "bigint", "decimal"], "shape": "id_like",
+      "last_digits": { "points": "review", "names": [["account"], ["checking"], ["savings"]] },
       "name": {
         "strong": [["iban"], ["bank", "account"], ["bank", "account", "number"], ["account", "iban"], ["bban"], ["clabe"], ["kontonummer"], ["rekeningnummer"], ["numero", "de", "cuenta"], ["numero", "cuenta"], ["cuenta", "bancaria"], ["compte", "bancaire"], ["numero", "de", "compte"], ["conto", "corrente"], ["numero", "conto"], ["bankverbindung"], ["conta", "bancaria"], ["numero", "conta"], ["kontonumer"], ["numer", "konta"], ["checking", "account"], ["savings", "account"], ["direct", "deposit", "account"]],
         "weak": [{ "seq": ["account", "number"], "promote_if": ["table_token:bank", "table_token:payment", "table_token:payout", "table_token:payroll", "table_token:billing", "sibling_name:routing", "sibling_name:iban", "sibling_name:swift", "sibling_name:bic", "sibling_name:sort"] }],
         "negative": [["account", "type"], ["account", "status"], ["bank", "account", "type"], ["bank", "name"], ["routing", "number"], ["account", "manager"]]
       },
       "values": [
+        { "id": "account.last4", "strength": "weak", "discover": false, "only_if_tokens": ["last4"], "regex": "^(?:[*xX#•.][*xX#•. -]*)?\\d{4}$" },
         { "id": "iban.mod97", "strength": "strong", "discover": true, "normalize": "strip_space_upper", "regex": "^[A-Z]{2}\\d{2}[A-Z0-9]{11,30}$", "validator": "iban_mod97" },
         { "id": "account.digits", "strength": "weak", "discover": false, "normalize": "strip_dash_space", "regex": "^\\d{6,17}$" }
       ]
@@ -150,12 +172,14 @@
     "national_id": {
       "tier": "restricted", "label": "National identifier", "mask": "redact",
       "types": ["string", "text", "integer", "bigint", "decimal"], "shape": "id_like",
+      "last_digits": { "points": "name", "names": [["social"], ["ss"], ["soc", "sec"]] },
       "name": {
         "strong": [["ssn"], ["social", "security", "number"], ["social", "security"], ["soc", "sec", "number"], ["social", "insurance", "number"], ["national", "id"], ["national", "identifier"], ["national", "id", "number"], ["national", "identity", "number"], ["national", "insurance", "number"], ["national", "insurance"], ["nino"], ["insee"], ["nir"], ["numero", "securite", "sociale"], ["securite", "sociale"], ["dni"], ["nie"], ["nuss"], ["bsn"], ["burgerservicenummer"], ["sofinummer"], ["personnummer"], ["personal", "number"], ["henkilotunnus"], ["hetu"], ["cpr"], ["fodselsnummer"], ["pesel"], ["aadhaar"], ["aadhar"], ["identity", "card", "number"], ["id", "card", "number"], ["identity", "number"], ["citizen", "id"], ["personalausweisnummer"], ["personalausweis"], ["ausweisnummer"], ["cedula"], ["curp"], ["nric"], ["mykad"], ["emirates", "id"], ["cnp"], ["egn"], ["oib"], ["jmbg"], ["nhs", "number"], ["documento", "identidad"], ["carta", "identita"], ["carte", "identite"], ["numero", "identite"], ["sin", "number"]],
         "weak": [{ "seq": ["sin"], "promote_if": ["person_table"] }, { "seq": ["nin"], "promote_if": ["person_table"] }, { "seq": ["id", "number"], "promote_if": ["person_table"] }, { "seq": ["rut"], "promote_if": ["person_table"] }, { "seq": ["government", "id"], "promote_if": ["person_table"] }],
         "negative": [["sin", "iva"], ["sin", "impuestos"], ["sin", "stock"], ["sin", "cos"], ["nie", "only"]]
       },
       "values": [
+        { "id": "national_id.last4", "strength": "weak", "discover": false, "only_if_tokens": ["last4"], "regex": "^(?:[*xX#•.][*xX#•. -]*)?\\d{4}$" },
         { "id": "ssn_us.dashed", "variant": "us_ssn", "strength": "strong", "discover": true, "regex": "^(?!000|666|9\\d\\d)\\d{3}([- ])(?!00)\\d{2}\\1(?!0000)\\d{4}$", "validator": "ssn_us_rules" },
         { "id": "ssn_us.digits", "variant": "us_ssn", "strength": "weak", "discover": false, "regex": "^(?!000|666|9\\d\\d)\\d{3}(?!00)\\d{2}(?!0000)\\d{4}$", "validator": "ssn_us_rules" },
         { "id": "nir_fr", "variant": "fr_nir", "strength": "strong", "discover": true, "normalize": "strip_space_upper", "regex": "^[1-478]\\d{2}(?:0[1-9]|1[0-2]|20|3\\d|4[0-2]|[5-9]\\d)(?:\\d{2}|2[AB])\\d{6}\\d{2}$", "validator": "nir_fr_key97" },
@@ -173,12 +197,14 @@
     "tax_id": {
       "tier": "restricted", "label": "Tax identifier", "mask": "redact",
       "types": ["string", "text", "integer", "bigint", "decimal"], "shape": "id_like",
+      "last_digits": { "points": "name", "names": [["taxpayer"], ["fein"]] },
       "name": {
         "strong": [["tax", "id"], ["tax", "number"], ["tax", "identification", "number"], ["tax", "identifier"], ["taxpayer", "id"], ["taxpayer", "number"], ["tin"], ["itin"], ["steuer", "id"], ["steuerid"], ["steueridentifikationsnummer"], ["steuernummer"], ["nif"], ["cpf"], ["codice", "fiscale"], ["codicefiscale"], ["utr"], ["tfn"], ["numero", "fiscal"], ["identifiant", "fiscal"], ["numero", "fiscal", "referencia"], ["codigo", "fiscal"], ["cuit"], ["cuil"]],
         "weak": [{ "seq": ["pan"], "promote_if": ["table_token:tax", "sibling_name:aadhaar", "table_token:kyc"] }, { "seq": ["vat", "number"], "promote_if": ["person_table"] }, { "seq": ["ein"], "promote_if": ["person_table"] }, { "seq": ["rfc"], "promote_if": ["person_table"] }],
         "negative": [["tax", "rate"], ["tax", "amount"], ["tax", "code"], ["tax", "exempt"], ["tin", "can"]]
       },
       "values": [
+        { "id": "tax_id.last4", "strength": "weak", "discover": false, "only_if_tokens": ["last4"], "regex": "^(?:[*xX#•.][*xX#•. -]*)?\\d{4}$" },
         { "id": "itin_us.dashed", "strength": "strong", "discover": true, "regex": "^9\\d{2}([- ])(?:5\\d|6[0-5]|7\\d|8[0-8]|9[0-2]|9[4-9])\\1\\d{4}$" },
         { "id": "cpf_br", "strength": "strong", "discover": true, "regex": "^(?:\\d{3}\\.\\d{3}\\.\\d{3}-\\d{2}|\\d{11})$", "validator": "cpf_br_mod11" },
         { "id": "cf_it", "strength": "strong", "discover": true, "normalize": "strip_space_upper", "regex": "^[A-Z]{6}[0-9LMNPQRSTUV]{2}[A-EHLMPR-T][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]$", "validator": "cf_it_check" },
@@ -190,23 +216,25 @@
     "passport_number": {
       "tier": "restricted", "label": "Passport number", "mask": "redact",
       "types": ["string", "text"], "shape": "id_like",
+      "last_digits": { "points": "name" },
       "name": {
         "strong": [["passport"], ["passport", "number"], ["passport", "id"], ["pasaporte"], ["numero", "pasaporte"], ["passeport"], ["numero", "passeport"], ["reisepass"], ["reisepassnummer"], ["passnummer"], ["passaporto"], ["paspoort"], ["paspoortnummer"], ["passaporte"], ["paszport"], ["passi"]],
         "weak": [],
         "negative": [["passport", "photo"], ["passport", "scan"], ["passport", "image"]]
       },
-      "values": [ { "id": "passport.shape", "strength": "weak", "discover": false, "normalize": "strip_space_upper", "regex": "^(?=[A-Z0-9]*\\d)[A-Z0-9]{6,9}$" } ]
+      "values": [ { "id": "passport.last4", "strength": "weak", "discover": false, "only_if_tokens": ["last4"], "regex": "^(?:[*xX#•.][*xX#•. -]*)?\\d{4}$" }, { "id": "passport.shape", "strength": "weak", "discover": false, "normalize": "strip_space_upper", "regex": "^(?=[A-Z0-9]*\\d)[A-Z0-9]{6,9}$" } ]
     },
 
     "drivers_license": {
       "tier": "restricted", "label": "Driver's license number", "mask": "redact",
       "types": ["string", "text"], "shape": "id_like",
+      "last_digits": { "points": "name" },
       "name": {
         "strong": [["driver", "license"], ["driver", "license", "number"], ["driving", "license"], ["driving", "license", "number"], ["dl", "number"], ["fuhrerschein"], ["fuhrerscheinnummer"], ["permis", "de", "conduire"], ["permis", "conduire"], ["carnet", "de", "conducir"], ["carnet", "conducir"], ["licencia", "de", "conducir"], ["licencia", "conducir"], ["rijbewijs"], ["rijbewijsnummer"], ["patente", "di", "guida"], ["carta", "de", "conducao"], ["korkort"], ["prawo", "jazdy"]],
         "weak": [{ "seq": ["dl"], "promote_if": ["person_table"] }, { "seq": ["license", "number"], "promote_if": ["person_table"] }],
         "negative": [["license", "key"], ["license", "type"], ["license", "plate"], ["software", "license"], ["license", "class"], ["dl", "state"], ["dl", "class"], ["license", "state"], ["dl", "endorsement"]]
       },
-      "values": [ { "id": "dl.shape", "strength": "weak", "discover": false, "normalize": "strip_space_upper", "regex": "^(?=[A-Z0-9-]*\\d)[A-Z0-9-]{5,16}$" } ]
+      "values": [ { "id": "dl.last4", "strength": "weak", "discover": false, "only_if_tokens": ["last4"], "regex": "^(?:[*xX#•.][*xX#•. -]*)?\\d{4}$" }, { "id": "dl.shape", "strength": "weak", "discover": false, "normalize": "strip_space_upper", "regex": "^(?=[A-Z0-9-]*\\d)[A-Z0-9-]{5,16}$" } ]
     },
 
     "special_category": {
@@ -215,9 +243,40 @@
       "name": {
         "strong": [["diagnosis"], ["diagnoses"], ["diagnosis", "code"], ["icd"], ["icd10"], ["icd", "code"], ["medication"], ["prescription"], ["allergy"], ["blood", "type"], ["blood", "group"], ["disability"], ["hiv"], ["hiv", "status"], ["pregnancy"], ["pregnant"], ["mrn"], ["medical", "record", "number"], ["medical", "condition"], ["medical", "history"], ["medical", "note"], ["health", "condition"], ["health", "status"], ["chronic", "condition"], ["symptom"], ["illness"], ["disease"], ["vaccination", "status"], ["genetic"], ["genotype"], ["dna"], ["mental", "health"], ["psychiatric"], ["substance", "abuse"],
                    ["religion"], ["religious", "affiliation"], ["religious", "belief"], ["ethnicity"], ["ethnic", "origin"], ["ethnic", "group"], ["racial", "origin"], ["sexual", "orientation"], ["biometric"], ["face", "template"], ["iris", "scan"], ["voice", "print"], ["criminal", "record"], ["criminal", "history"], ["conviction"], ["arrest", "record"], ["trade", "union"], ["union", "membership"], ["political", "party"], ["political", "affiliation"], ["political", "opinion"],
-                   ["diagnostico"], ["diagnostic"], ["diagnose"], ["enfermedad"], ["maladie"], ["krankheit"], ["malattia"], ["doenca"], ["ziekte"], ["medicamento"], ["medicament"], ["medikament"], ["farmaco"], ["alergia"], ["allergie"], ["grupo", "sanguineo"], ["groupe", "sanguin"], ["blutgruppe"], ["gruppo", "sanguigno"], ["bloedgroep"], ["discapacidad"], ["behinderung"], ["disabilita"], ["embarazo"], ["grossesse"], ["schwangerschaft"], ["gravidanza"], ["religione"], ["religiao"], ["religie"], ["konfession"], ["etnia"], ["ethnie"], ["antecedentes", "penales"], ["casier", "judiciaire"], ["vorstrafen"], ["casellario", "giudiziale"]],
-        "weak": [{ "seq": ["injury"], "promote_if": ["person_table", "person_linked"] }, { "seq": ["treatment"], "promote_if": ["person_table", "person_linked"] }, { "seq": ["race"], "promote_if": ["person_table", "person_linked"] }, { "seq": ["faith"], "promote_if": ["person_table", "person_linked"] }, { "seq": ["fingerprint"], "promote_if": ["person_table", "person_linked"] }, { "seq": ["condition"], "promote_if": ["table_token:patient", "table_token:medical", "table_token:health"] }, { "seq": ["orientation"], "promote_if": ["person_table"] }],
-        "negative": [["race", "number"], ["race", "name"], ["race", "date"], ["race", "time"], ["race", "day"], ["race", "track"], ["race", "course"], ["race", "distance"], ["race", "result"], ["race", "position"], ["race", "id"], ["race", "condition"], ["device", "fingerprint"], ["browser", "fingerprint"], ["card", "fingerprint"], ["key", "fingerprint"], ["file", "fingerprint"], ["certificate", "fingerprint"], ["ssh", "fingerprint"], ["treatment", "group"], ["water", "treatment"], ["surface", "treatment"], ["page", "orientation"], ["screen", "orientation"], ["image", "orientation"], ["device", "orientation"]]
+                   ["diagnostico"], ["diagnostic"], ["diagnose"], ["enfermedad"], ["maladie"], ["krankheit"], ["malattia"], ["doenca"], ["ziekte"], ["medicamento"], ["medicament"], ["medikament"], ["farmaco"], ["alergia"], ["allergie"], ["grupo", "sanguineo"], ["groupe", "sanguin"], ["blutgruppe"], ["gruppo", "sanguigno"], ["bloedgroep"], ["discapacidad"], ["behinderung"], ["disabilita"], ["embarazo"], ["grossesse"], ["schwangerschaft"], ["gravidanza"], ["religione"], ["religiao"], ["religie"], ["konfession"], ["etnia"], ["ethnie"], ["antecedentes", "penales"], ["casier", "judiciaire"], ["vorstrafen"], ["casellario", "giudiziale"],
+                   { "seq": ["lab", "result"], "types": ["string", "text", "boolean", "integer", "smallint", "decimal", "float", "double"] }, { "seq": ["laboratory", "result"], "types": ["string", "text", "boolean", "integer", "smallint", "decimal", "float", "double"] }, ["lab", "test"], ["medicine"], ["drug", "name"], ["drug", "code"], ["rx", "number"], ["rx", "name"], ["rxnorm"], ["medical", "procedure"], ["surgical", "procedure"], ["medical", "treatment"], ["surgery"], ["preexisting", "condition"], ["pre", "existing", "condition"], ["chief", "complaint"], ["medical", "notes"], ["clinical", "note"], ["clinical", "notes"], ["vaccination"], ["immunization"], ["immunisation"], ["cpt", "code"], ["hcpcs"], ["loinc"], ["snomed"]],
+        "weak": [{ "seq": ["injury"], "promote_if": ["person_table", "person_linked"] }, { "seq": ["treatment"], "promote_if": ["person_table", "person_linked"], "review_if": ["health_subject", "whole_name"] }, { "seq": ["race"], "promote_if": ["person_table", "person_linked"] }, { "seq": ["faith"], "promote_if": ["person_table", "person_linked"] }, { "seq": ["fingerprint"], "promote_if": ["person_table", "person_linked"] }, { "seq": ["condition"], "promote_if": ["table_token:patient", "table_token:medical", "table_token:health"], "review_if": ["health_subject"] }, { "seq": ["orientation"], "promote_if": ["person_table"] },
+                 { "seq": ["rx"], "types": ["string", "text"], "promote_if": ["person_table", "health_context"], "review_if": ["whole_name"], "only_if": ["person_table", "health_context", "whole_name"] },
+                 { "seq": ["drug"], "types": ["string", "text"], "promote_if": ["person_table", "health_context"], "review_if": ["whole_name"], "only_if": ["person_table", "health_context", "whole_name"] },
+                 { "seq": ["procedure", "code"], "promote_if": ["health_context"], "review_if": ["plain_name"], "only_if": ["plain_name"] },
+                 { "seq": ["procedure"], "review_if": ["health_subject"], "only_if": ["health_subject"] },
+                 { "seq": ["result"], "types": ["string", "text", "boolean", "integer", "smallint", "decimal", "float", "double"], "review_if": ["health_subject"], "only_if": ["health_subject"] },
+                 { "seq": ["therapy"], "promote_if": ["person_table", "person_linked"], "review_if": ["health_context", "whole_name"], "only_if": ["person_table", "person_linked", "health_context", "whole_name"] },
+                 { "seq": ["dosage"], "review_if": ["person_table", "health_context"], "only_if": ["person_table", "health_context"] },
+                 { "seq": ["vaccine"], "review_if": ["person_table", "health_context"], "only_if": ["person_table", "health_context"] },
+                 { "seq": ["cpt"], "types": ["string", "text", "integer"], "promote_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["ndc"], "types": ["string", "text"], "promote_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["member", "number"], "types": ["string", "text", "integer", "bigint", "decimal"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["subscriber", "number"], "types": ["string", "text", "integer", "bigint", "decimal"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["policy", "number"], "types": ["string", "text", "integer", "bigint", "decimal"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["beneficiary", "number"], "types": ["string", "text", "integer", "bigint", "decimal"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["member", "id"], "types": ["string", "text", "integer", "bigint", "smallint", "decimal", "uuid"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["subscriber", "id"], "types": ["string", "text", "integer", "bigint", "smallint", "decimal", "uuid"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["policy", "id"], "types": ["string", "text", "integer", "bigint", "smallint", "decimal", "uuid"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["beneficiary", "id"], "types": ["string", "text", "integer", "bigint", "smallint", "decimal", "uuid"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["service", "date"], "types": ["date", "datetime", "timestamp", "timestamptz", "string"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["date", "of", "service"], "types": ["date", "datetime", "timestamp", "timestamptz", "string"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["dos"], "types": ["date", "datetime", "timestamp", "timestamptz", "string"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["service", "start", "date"], "types": ["date", "datetime", "timestamp", "timestamptz", "string"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["service", "end", "date"], "types": ["date", "datetime", "timestamp", "timestamptz", "string"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["service", "from", "date"], "types": ["date", "datetime", "timestamp", "timestamptz", "string"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["service", "to", "date"], "types": ["date", "datetime", "timestamp", "timestamptz", "string"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["denial", "code"], "types": ["string", "text", "integer", "smallint", "bigint"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["denial", "reason"], "types": ["string", "text", "integer", "smallint", "bigint"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["denial", "reason", "code"], "types": ["string", "text", "integer", "smallint", "bigint"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["remark", "code"], "types": ["string", "text", "integer", "smallint", "bigint"], "review_if": ["health_context"], "only_if": ["health_context"] },
+                 { "seq": ["adjustment", "reason", "code"], "types": ["string", "text", "integer", "smallint", "bigint"], "review_if": ["health_context"], "only_if": ["health_context"] }],
+        "negative": [["race", "number"], ["race", "name"], ["race", "date"], ["race", "time"], ["race", "day"], ["race", "track"], ["race", "course"], ["race", "distance"], ["race", "result"], ["race", "position"], ["race", "id"], ["race", "condition"], ["device", "fingerprint"], ["browser", "fingerprint"], ["card", "fingerprint"], ["key", "fingerprint"], ["file", "fingerprint"], ["certificate", "fingerprint"], ["ssh", "fingerprint"], ["treatment", "group"], ["water", "treatment"], ["surface", "treatment"], ["page", "orientation"], ["screen", "orientation"], ["image", "orientation"], ["device", "orientation"], ["result", "code"], ["result", "count"]]
       },
       "values": [
         { "id": "icd10.shape", "strength": "weak", "discover": false, "normalize": "upper", "regex": "^[A-TV-Z][0-9][0-9AB](?:\\.?[0-9A-KXZ]{1,4})?$" },
@@ -418,7 +477,8 @@
       "name": {
         "hints": [["notes"], ["note"], ["comment"], ["comments"], ["remarks"], ["description"], ["memo"], ["message"], ["body"], ["content"], ["details"], ["narrative"], ["bio"], ["about"], ["summary"], ["feedback"], ["payload"], ["data"], ["json"], ["metadata"], ["attributes"], ["properties"], ["extra"], ["misc"],
                   ["notas"], ["observaciones"], ["comentario"], ["commentaire"], ["remarque"], ["bemerkung"], ["kommentar"], ["notiz"], ["nota"], ["osservazioni"], ["opmerking"], ["observacao"]],
-        "strong": [], "weak": [], "negative": []
+        "strong": [], "negative": [],
+        "weak": [{ "seq": ["notes"], "types": ["string", "text"], "review_if": ["health_context"], "only_if": ["health_context"] }, { "seq": ["note"], "types": ["string", "text"], "review_if": ["health_context"], "only_if": ["health_context"] }, { "seq": ["comment"], "types": ["string", "text"], "review_if": ["health_context"], "only_if": ["health_context"] }, { "seq": ["comments"], "types": ["string", "text"], "review_if": ["health_context"], "only_if": ["health_context"] }, { "seq": ["remarks"], "types": ["string", "text"], "review_if": ["health_context"], "only_if": ["health_context"] }, { "seq": ["narrative"], "types": ["string", "text"], "review_if": ["health_context"], "only_if": ["health_context"] }, { "seq": ["memo"], "types": ["string", "text"], "review_if": ["health_context"], "only_if": ["health_context"] }]
       },
       "spans": [
         { "detector": "email.syntax", "find": "(?<![A-Za-z0-9.!#$%&'*+/=?^_`{|}~-])[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\\.[A-Za-z]{2,63}(?![A-Za-z0-9-])" },

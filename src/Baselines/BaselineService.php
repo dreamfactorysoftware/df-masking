@@ -6,6 +6,7 @@ use DreamFactory\Core\Exceptions\BadRequestException;
 use DreamFactory\Core\Exceptions\ConflictResourceException;
 use DreamFactory\Core\Exceptions\NotFoundException;
 use DreamFactory\Core\Exceptions\ServiceUnavailableException;
+use DreamFactory\Core\Masking\Resources\Handlers\RuleHandler;
 use DreamFactory\Core\Masking\Scanner\ScanLauncher;
 use DreamFactory\Core\Masking\Scanner\ScanRunner;
 use DreamFactory\Core\Masking\Scanner\ScanState;
@@ -51,6 +52,7 @@ final class BaselineService
     public static function list(): array
     {
         $state = State::capture();
+        $chosen = ChosenBaseline::get($state->adopted)['id'];
         $out = [];
         foreach (BaselineRegistry::all() as $baseline) {
             $controls = Evaluator::controls($baseline, $state);
@@ -62,6 +64,7 @@ final class BaselineService
                 'summary' => $baseline['summary'],
                 'adopted' => $state->isAdopted($baseline['id']),
                 'adopted_at' => Time::iso($state->adopted[$baseline['id']]['adopted_at'] ?? null),
+                'chosen' => $baseline['id'] === $chosen,
                 'score' => Evaluator::score($controls),
             ];
         }
@@ -81,6 +84,8 @@ final class BaselineService
         $state ??= State::capture();
         $controls = Evaluator::controls($baseline, $state);
         $adoption = $state->adopted[$id] ?? null;
+        $chosen = ChosenBaseline::get($state->adopted);
+        $isChosen = $chosen['id'] === $id;
 
         return [
             'id' => $baseline['id'],
@@ -92,10 +97,74 @@ final class BaselineService
             'adopted_at' => Time::iso($adoption['adopted_at'] ?? null),
             'adopted_by' => $adoption['adopted_by'] ?? null,
             'applied_at' => Time::iso($adoption['applied_at'] ?? null),
+            'chosen' => $isChosen,
+            'chosen_by' => $isChosen ? $chosen['by'] : null,
+            'chosen_at' => $isChosen ? Time::iso($chosen['at']) : null,
             'score' => Evaluator::score($controls),
             'controls' => $controls,
-            'changes' => Planner::wire(Planner::plan($baseline, $state, $modeOn)),
-        ];
+            'changes' => self::wireChanges(Planner::plan($baseline, $state, $modeOn)),
+        ] + self::services($baseline);
+    }
+
+    /**
+     * The wire shape of a plan. A detection rule says how many known columns it would match and how
+     * many of them are not masked now (`matches`, `new`; null when only a scan can tell): one that
+     * matches nothing changes nothing for anybody.
+     */
+    private static function wireChanges(array $changes): array
+    {
+        $columns = null;
+        $out = [];
+        foreach (Planner::wire($changes) as $i => $wire) {
+            $op = $changes[$i]['op'];
+            if ($op['type'] === 'rule') {
+                try {
+                    $found = RuleHandler::preview($op['match'], $op['pattern'], $columns);
+                } catch (\Throwable $e) {
+                    $found = [];
+                }
+                $wire += ['matches' => $found['matches'] ?? null, 'new' => $found['new'] ?? null];
+            }
+            $out[] = $wire;
+        }
+
+        return $out;
+    }
+
+    /**
+     * The databases that hold what the baseline is about, the one with the most columns first:
+     * `suggested_service` is the one to show for it.
+     *
+     * @return array{services:list<array{service:string,label:string,columns:int,classes:list<string>}>|null,suggested_service:?string}
+     */
+    private static function services(array $baseline): array
+    {
+        try {
+            $names = array_column(Coverage::covered(true), null, 'id');
+            $found = [];
+            if ($names !== []) {
+                $rows = DB::table(Tables::COLUMN)->whereIn('service_id', array_keys($names))->whereIn('verdict', ['masked', 'review'])
+                    ->whereIn('class', $baseline['protected_classes'] ?? [])->groupBy('service_id', 'class')
+                    ->get(['service_id', 'class', DB::raw('COUNT(*) as n')]);
+                foreach ($rows as $row) {
+                    $service = $names[(int)$row->service_id];
+                    $found[(int)$row->service_id] ??= ['service' => $service['name'], 'label' => trim((string)($service['label'] ?? '')) ?: $service['name'], 'columns' => 0, 'classes' => []];
+                    $found[(int)$row->service_id]['columns'] += (int)$row->n;
+                    $found[(int)$row->service_id]['classes'][] = (string)$row->class;
+                }
+            }
+            foreach ($found as &$one) {
+                $one['classes'] = array_values(array_intersect($baseline['protected_classes'], $one['classes']));
+            }
+            unset($one);
+            usort($found, static fn (array $a, array $b): int => [$b['columns'], $a['label']] <=> [$a['columns'], $b['label']]);
+
+            return ['services' => $found, 'suggested_service' => $found[0]['service'] ?? null];
+        } catch (\Throwable $e) {
+            Log::warning('df-masking baselines: the databases a baseline is about could not be read: ' . $e->getMessage());
+
+            return ['services' => null, 'suggested_service' => null];
+        }
     }
 
     /**
@@ -159,6 +228,9 @@ final class BaselineService
         if ($ruleAdded) {
             self::reevaluateRules();
         }
+        if (ChosenBaseline::get(null)['id'] === null) {
+            ChosenBaseline::forget(); // "none" was chosen before: now it is the one applied last
+        }
 
         $activityActor = $actor; // null => Activity resolves the HTTP caller
         $count = count($changes);
@@ -176,7 +248,7 @@ final class BaselineService
         if ($modeChange !== null) {
             Activity::log(
                 'mode',
-                sprintf('Masking set to %s by the %s baseline', $modeChange === 'on' ? 'On' : 'Preview', $baseline['name']),
+                sprintf('%s by the %s baseline', $modeChange === 'on' ? 'Masking set to On' : 'New keys get real values', $baseline['name']),
                 null,
                 ['baseline' => $baseline['id']],
                 $activityActor
@@ -252,6 +324,25 @@ final class BaselineService
     }
 
     /**
+     * Makes a baseline the one this instance works towards, for all administrators, or with
+     * $chosen false none when it is this one. Nothing else changes.
+     *
+     * @throws NotFoundException
+     */
+    public static function choose(string $id, bool $chosen): array
+    {
+        $baseline = self::definition($id);
+        $state = State::capture();
+        $isChosen = ChosenBaseline::get($state->adopted)['id'] === $id;
+        if ($chosen !== $isChosen) {
+            ChosenBaseline::set($chosen ? $id : null, Caller::current()->label(), $state->now);
+            Activity::log('baseline', sprintf($chosen ? 'Chose the %s baseline' : 'The %s baseline is no longer the chosen one', $baseline['name']), $id);
+        }
+
+        return self::detail($id, false, $state);
+    }
+
+    /**
      * Stops tracking a baseline. The settings it applied stay as they are.
      *
      * @throws NotFoundException
@@ -260,6 +351,9 @@ final class BaselineService
     {
         $baseline = self::definition($id);
         $deleted = DB::table(Tables::BASELINE)->where('baseline_id', $id)->delete();
+        if ((ChosenBaseline::get(null)['id'] ?? null) === $id) {
+            ChosenBaseline::forget();
+        }
         if ($deleted > 0) {
             Activity::log(
                 'baseline',
@@ -273,14 +367,83 @@ final class BaselineService
         return self::detail($id);
     }
 
-    /** @throws NotFoundException */
-    public static function report(string $id): array
+    /**
+     * What the detection rules of a baseline would find in the columns known now, before Apply
+     * adds them. Nothing is changed and no value is read.
+     *
+     * `exists`: the rule is there already; `new`: columns it would mask that are not masked now
+     * (never one a person decided about). A rule about values has null for both and no columns:
+     * only a scan can tell. A name rule that matches nothing says `why`:
+     *
+     *   key_column    no column has such a name, but `columns` are key columns that may hold it
+     *   not_scanned   no column has such a name in what is known; `databases` were never scanned
+     *   no_such_name  no column has such a name
+     *
+     * @throws NotFoundException
+     */
+    public static function rules(string $id): array
     {
         $baseline = self::definition($id);
+        $stored = State::storedRules();
+        $columns = null; // read once for all rules
+        $unscanned = null;
+
+        return [
+            'id' => $baseline['id'],
+            'name' => $baseline['name'],
+            'rules' => array_map(static function (array $rule) use ($stored, &$columns, &$unscanned): array {
+                $found = RuleHandler::preview($rule['match'], $rule['pattern'], $columns);
+                $why = $found['matches'] !== 0 ? null
+                    : self::whyNothing($rule, $columns, $unscanned ??= State::unscannedDatabases());
+
+                return [
+                    'title' => $rule['title'],
+                    'match' => $rule['match'],
+                    'pattern' => $rule['pattern'],
+                    'class' => $rule['class'],
+                    'exists' => Planner::ruleExists($rule, $stored),
+                ] + $found + ['why' => $why];
+            }, array_values($baseline['apply']['rules'] ?? [])),
+        ];
+    }
+
+    /** @return array{code:string,columns:list<string>,databases:list<string>} */
+    private static function whyNothing(array $rule, array $columns, array $unscanned): array
+    {
+        $keys = RuleHandler::similarKeys($rule['pattern'], $rule['class'], $columns);
+
+        return [
+            'code' => $keys !== [] ? 'key_column' : ($unscanned !== [] ? 'not_scanned' : 'no_such_name'),
+            'columns' => $keys,
+            'databases' => $unscanned,
+        ];
+    }
+
+    /**
+     * Everybody a check of a baseline speaks of, with what each reads and how often (FindingReaders).
+     *
+     * @throws NotFoundException|\DreamFactory\Core\Exceptions\BadRequestException
+     */
+    public static function readers(string $id, string $control, ?array $change = null): array
+    {
+        return FindingReaders::of(self::definition($id), $control, State::capture(), $change);
+    }
+
+    /**
+     * @param string|null $service only this database (Report::build())
+     * @throws NotFoundException
+     */
+    public static function report(string $id, ?string $service = null): array
+    {
+        $baseline = self::definition($id);
+        $one = $service === null ? null : Coverage::byName($service);
+        if ($service !== null && ($one === null || !$one['covered'])) {
+            throw new NotFoundException("'$service' is not a database service Data Masking covers.");
+        }
         $state = State::capture();
         $detail = self::detail($id, false, $state);
 
-        return Report::build($baseline, $state, $detail);
+        return Report::build($baseline, $state, $detail, $one);
     }
 
     /** @throws NotFoundException */

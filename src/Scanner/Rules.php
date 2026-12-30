@@ -125,6 +125,29 @@ final class Rules
         return $best;
     }
 
+    /**
+     * The strictest rule that masked a column, by the lines rules leave in its evidence, or null.
+     *
+     * @param list<array> $lines
+     */
+    public function fromEvidence(array $lines): ?array
+    {
+        $best = null;
+        foreach (array_merge($this->name, $this->value) as $rule) {
+            $own = self::describe($rule);
+            foreach ($lines as $line) {
+                $text = (string) ($line['text'] ?? '');
+                $wrote = $text === $own || ($rule['match'] === 'value' && str_starts_with($text, $own . ': ')
+                    && preg_match('/^\d+ of \d+ values match$/', substr($text, strlen($own) + 2)) === 1);
+                if ($wrote && (int) ($line['points'] ?? 0) > 0
+                    && ($best === null || self::classRank($rule['class']) > self::classRank($best['class']))) {
+                    $best = $rule;
+                }
+            }
+        }
+        return $best;
+    }
+
     /** The value-rule threshold, shared by scans and POST rule/test. */
     public static function valueRuleMatches(int $matched, int $nonNull): bool
     {

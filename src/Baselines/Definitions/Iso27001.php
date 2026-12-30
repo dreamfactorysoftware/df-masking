@@ -41,8 +41,13 @@ final class Iso27001
                     'refs' => ['ISO 27001 A.5.12'],
                 ],
                 [
+                    'id' => Checks::MASKING_UNDECIDED,
+                    'title' => 'Every column is recognized or decided',
+                    'refs' => ['ISO 27001 A.5.12'],
+                ],
+                [
                     'id' => Checks::MASKING_CLASSES,
-                    'title' => 'No restricted columns marked not sensitive',
+                    'title' => 'No restricted columns marked not personal',
                     'refs' => ['ISO 27001 A.5.12', 'ISO 27001 A.5.34'],
                 ],
                 [

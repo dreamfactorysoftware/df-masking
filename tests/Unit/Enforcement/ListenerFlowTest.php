@@ -25,6 +25,7 @@ use DreamFactory\Core\Masking\Tests\TestCase;
 use DreamFactory\Core\Utility\ServiceResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Cache;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
@@ -56,6 +57,7 @@ final class ListenerFlowTest extends TestCase
             ['id' => 11, 'name' => 'mongo', 'type' => 'mongodb'],
         ]);
         $this->app->instance('df.service', $this->fakeServiceManager());
+        Cache::put('service_mgr:crm', ['config' => ['cache_enabled' => false]]); // as DreamFactory keeps it
         $this->app->instance('request', Request::create('/api/v2/crm/_table/customers'));
 
         $rows = [

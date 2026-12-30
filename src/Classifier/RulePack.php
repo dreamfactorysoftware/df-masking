@@ -103,9 +103,12 @@ final class RulePack
                     $add(self::phraseSeq($p));
                 }
             }
+            foreach ($c['last_digits']['names'] ?? [] as $p) {
+                $add($p);
+            }
         }
         $ctx = $this->d['context'];
-        foreach ($ctx['known_clear'] as $p) {
+        foreach (array_merge($ctx['known_clear'], $ctx['health']['words'] ?? [], $ctx['health']['table_words'] ?? []) as $p) {
             $add($p);
         }
         foreach (['person_nouns', 'modifiers', 'address_siblings', 'date_roles', 'created_tokens'] as $k) {

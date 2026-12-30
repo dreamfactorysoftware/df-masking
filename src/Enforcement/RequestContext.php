@@ -19,6 +19,21 @@ final class RequestContext
     /** @var list<string> "filter:ssn", "order:email", ... */
     public array $dropped = [];
 
+    /** @var list<string> covered columns a filter compared with the stored values */
+    public array $compared = [];
+
+    /** Records were asked for by the values of a covered column that is not compared (Listener::guardIdLookup()). */
+    public bool $unknownId = false;
+
+    /**
+     * @var list<array{0:int,1:string,2:string}> [service id, table, "filter:ssn"]: what internal requests made for this one
+     *      dropped, such as those for related records
+     */
+    public array $inner = [];
+
+    /** @var list<string> masked fields the answer contains, as in the Masked-Fields header */
+    public array $maskedNames = [];
+
     /**
      * Position in the request-scoped dropped collector when this context was created: items
      * collected from then on (this request's and those of internal requests DreamFactory made
@@ -31,6 +46,12 @@ final class RequestContext
      *      reads masked columns (filters on them are guarded like filters on those columns)
      */
     public array $filterGuard = [];
+
+    /**
+     * @var array<string,mixed> routines: names whose text is not looked through for values, '*' for all
+     *      but the hidden ones: the caller gets single columns otherwise (ResponseMasker::maskRoutine())
+     */
+    public array $shown = [];
 
     /**
      * @param array<string,array> $hidden lower-cased field => policy entry + name/column/type

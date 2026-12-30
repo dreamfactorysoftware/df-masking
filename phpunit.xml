@@ -36,6 +36,9 @@
         <testsuite name="Baselines">
             <directory>tests/Unit/Baselines</directory>
         </testsuite>
+        <testsuite name="Decisions">
+            <directory>tests/Unit/Decisions</directory>
+        </testsuite>
         <testsuite name="Integration">
             <directory>tests/Unit/Integration</directory>
         </testsuite>

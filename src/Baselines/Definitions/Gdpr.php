@@ -45,8 +45,13 @@ final class Gdpr
                     'refs' => ['GDPR Art. 25(1)'],
                 ],
                 [
+                    'id' => Checks::MASKING_UNDECIDED,
+                    'title' => 'Every column is recognized or decided',
+                    'refs' => ['GDPR Art. 25(1)'],
+                ],
+                [
                     'id' => Checks::MASKING_CLASSES,
-                    'title' => 'No identifiers or special-category data marked not sensitive',
+                    'title' => 'No identifiers or special-category data marked not personal',
                     'refs' => ['GDPR Art. 25(1)', 'GDPR Art. 9(1)', 'GDPR Art. 87'],
                 ],
                 [

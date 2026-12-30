@@ -7,14 +7,17 @@ namespace DreamFactory\Core\Masking\Enforcement;
 use DreamFactory\Core\Masking\Masking\Masker;
 use DreamFactory\Core\Masking\Support\Activity;
 use DreamFactory\Core\Masking\Support\Caller;
-use DreamFactory\Core\Masking\Support\Settings;
+use DreamFactory\Core\Masking\Support\EffectiveValues;
+use DreamFactory\Core\Masking\Support\RoleEnforcement;
+use DreamFactory\Core\Masking\Support\Subject;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
- * Masks GET /api/v2/{service}/_spec?model=true on covered services when masking is on.
+ * Masks GET /api/v2/{service}/_spec?model=true on covered services when masking is on
+ * (for everyone, or for the role of the caller: RoleEnforcement).
  *
  * A request counts as a _spec model request exactly when DreamFactory treats it as one
  * (specRequest()): the service and resource come from the matched route (any version, v2.0,
@@ -46,12 +49,12 @@ final class SpecMiddleware
         }
         [$service, $model] = $spec;
         try {
-            if (Settings::mode() !== 'on') {
+            if (RoleEnforcement::mode() !== 'on') {
                 return $next($request);
             }
             $kind = ServiceClass::kindOf($service);
             // _spec skips the API events, so the uncovered-database AI block is enforced here.
-            if ($kind === ServiceClass::UNCOVERED && Caller::current()->isAi()) {
+            if ($kind === ServiceClass::UNCOVERED && Caller::current()->isAi() && EffectiveValues::live()->applies(Subject::of(Caller::current()))) {
                 Activity::logThrottled(
                     'ai-uncovered-spec|' . $service . '|' . (Caller::current()->userId() ?? '-') . '|' . (Caller::current()->appId() ?? '-'),
                     600,
@@ -120,7 +123,7 @@ final class SpecMiddleware
      *
      * @return array{0:?string,1:?string}
      */
-    private static function routeOf(Request $request): array
+    public static function routeOf(Request $request): array
     {
         try {
             $route = $request->route();

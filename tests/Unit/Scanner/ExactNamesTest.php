@@ -11,6 +11,7 @@ use DreamFactory\Core\Masking\Scanner\Examples;
 use DreamFactory\Core\Masking\Scanner\ScanRunner;
 use DreamFactory\Core\Masking\Scanner\ScanState;
 use DreamFactory\Core\Masking\Support\Catalog;
+use DreamFactory\Core\Masking\Support\ColumnFormats;
 use DreamFactory\Core\Masking\Support\Coverage;
 use DreamFactory\Core\Masking\Support\PolicyVersion;
 use DreamFactory\Core\Masking\Support\Tables;
@@ -57,6 +58,7 @@ final class ExactNamesTest extends TestCase
             $t->timestamp('scanned_at')->nullable();
             $t->timestamps();
         });
+        ColumnFormats::forget();
         DB::statement('CREATE UNIQUE INDEX dm_column_svc_tbl_col_unique ON dm_column (service_id, table_name'
             . ($ciIndex ? '' : ' COLLATE BINARY') . ', column_name' . ($ciIndex ? '' : ' COLLATE BINARY') . ')');
     }

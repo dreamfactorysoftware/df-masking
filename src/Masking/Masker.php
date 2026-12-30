@@ -20,11 +20,15 @@ use DreamFactory\Core\Masking\Support\Settings;
  *             MM/YY keeps the year ("••/28"); anything else -> redact
  *  - token    <PREFIX>_<8 lowercase hex> = first 8 hex of HMAC-SHA256(instance key,
  *             class "\0" normalized value): stable and joinable inside an instance
+ *  - year_month  dates: the year and the month as ISO 8601 writes them ("1984-03")
+ *  - year_iso    dates: the year as ISO 8601 writes it ("1984")
+ *  - number   numeric keys: another number, the same for the same value everywhere (StandInNumber)
  *  - null     null
  *  - span     free text: only detected personal-data spans become "••••••"
+ *  - held     "***": text of a column that is held back until somebody decides about it
  *
  * Rules: null stays null. Non-string scalars (int/float/bool) become null under every format
- * except token (which tokenizes their string form). Arrays/objects (JSON columns) become null,
+ * except token (which tokenizes their string form) and number. Arrays/objects (JSON columns) become null,
  * except token (tokenizes the JSON) and span (masks spans in every string leaf). Restricted
  * classes never get a token (hashing a list of likely values would reverse it): token falls back to redact.
  * Values that are not valid UTF-8 (binary data) are redacted.
@@ -38,9 +42,15 @@ final class Masker
     /** The mask character (U+2022 BULLET) in every masked value the API returns. */
     public const GLYPH = "\u{2022}";
 
+    /** What text comes as while nobody has decided about its column (Support\ColumnFormats::held()). */
+    public const HELD = '***';
+
     public const REDACT_RUN = 8;
     public const SPAN_RUN = 6;
     public const TOKEN_HEX = 8;
+
+    /** Formats of date columns that make a shorter date; the column itself never holds one. */
+    public const PARTIAL_DATES = ['year_month', 'year_iso'];
 
     private const FALLBACK_PREFIX = 'VAL';
 
@@ -48,6 +58,7 @@ final class Masker
     private const TOKEN_MEMO_MAX = 20000;
 
     private ?string $key;
+    private ?StandInNumber $numbers = null;
     private ?\HashContext $hmac = null;
     /** @var array<string,array{0:?string,1:string}> class => [tier, token prefix] */
     private array $classInfo = [];
@@ -77,6 +88,9 @@ final class Masker
                 return (is_string($value) && $this->isToken($value, $classId)) ? $value : $this->token($classId, $value);
             }
         }
+        if ($format === 'number') {
+            return $this->number($value);
+        }
         if (is_array($value) || is_object($value)) {
             return $format === 'span' ? $this->maskSpansDeep($value) : null;
         }
@@ -95,7 +109,10 @@ final class Masker
             'last4' => $this->last4($value),
             'initial' => $this->initial($value),
             'year' => $this->year($value),
+            'year_month' => self::partialDate($value, true),
+            'year_iso' => self::partialDate($value, false),
             'span' => $this->maskSpans($value),
+            'held' => self::HELD,
             default => self::redacted(), // unknown format: fail closed
         };
     }
@@ -104,15 +121,26 @@ final class Masker
      * True when $value is one of the masker's own outputs for this class: contains a mask glyph
      * (for span: a run of three or more, so free text with a bullet list is not mistaken), or
      * is this class's token. For the null format a null is "masked". Format changes between a
-     * read and a write are tolerated: any glyph or this class's token counts.
+     * read and a write are tolerated: any glyph or this class's token counts. Of a numeric key,
+     * any negative number: a stand-in is one, a key is not. Of a date shown by year or month, a year
+     * or a month on its own: a date has a day.
      */
     public function isMasked(mixed $value, string $classId, string $format): bool
     {
         if ($value === null) {
             return $format === 'null';
         }
+        if ($format === 'number' && (is_int($value) || is_float($value) || is_string($value)) && is_numeric($value)) {
+            return $value < 0;
+        }
+        if (in_array($format, self::PARTIAL_DATES, true) && self::isPartialDate($value)) {
+            return true;
+        }
         if (!is_string($value) || $value === '') {
             return false;
+        }
+        if ($format === 'held' && $value === self::HELD) {
+            return true;
         }
         if (str_contains($value, self::GLYPH . self::GLYPH . self::GLYPH)) {
             return true;
@@ -290,6 +318,65 @@ final class Masker
         }
 
         return self::redacted();
+    }
+
+    /**
+     * "1984-03" or "1984" of a date as databases write it: "1984-03-12", "1984/3/12 10:00", "12-MAR-1984",
+     * "Mar 12 1984 10:00AM". Where the month cannot be told with certainty ("03/12/1984") nothing is shown.
+     */
+    private static function partialDate(string $v, bool $month): string
+    {
+        $v = trim($v);
+        if (self::isPartialDate($v)) {
+            return $month ? $v : substr($v, 0, 4);
+        }
+        [$y, $m] = [null, null];
+        if (preg_match('/^(\d{4})([-\/.])(\d{1,2})\2\d{1,2}(?!\d)/', $v, $d) === 1) {
+            [$y, $m] = [$d[1], (int)$d[3]];
+        } elseif (preg_match('/^\d{1,2}[- ]([a-z]{3})[a-z]*[- ](\d{4})(?!\d)/i', $v, $d) === 1) {
+            [$y, $m] = [$d[2], self::monthOf($d[1])];
+        } elseif (preg_match('/^([a-z]{3})[a-z]*\s+\d{1,2},?\s+(\d{4})(?!\d)/i', $v, $d) === 1) {
+            [$y, $m] = [$d[2], self::monthOf($d[1])];
+        }
+        if ($y === null || $y === '0000' || $m < 1 || $m > 12) {
+            return self::redacted();
+        }
+
+        return $month ? sprintf('%s-%02d', $y, $m) : $y;
+    }
+
+    private static function monthOf(string $name): int
+    {
+        return (int)array_search(strtolower($name), ['', 'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'], true);
+    }
+
+    /** "1984" or "1984-03", as text or, for the year, as a number. */
+    public static function isPartialDate(mixed $value): bool
+    {
+        return (is_string($value) || is_int($value)) && preg_match('/^\d{4}(?:-(?:0[1-9]|1[0-2]))?$/D', trim((string)$value)) === 1;
+    }
+
+    /** A key that comes as text stays text. */
+    private function number(mixed $value): int|float|string|null
+    {
+        if (is_float($value) && ($value !== floor($value) || abs($value) > 9007199254740991)) {
+            return null;
+        }
+        if (is_string($value) && (!preg_match('/^-?[1-9]\d{0,18}$/D', $value) || (string)(int)$value !== $value)) {
+            return is_numeric($value) ? null : self::redacted();
+        }
+        if (!is_int($value) && !is_float($value) && !is_string($value)) {
+            return null;
+        }
+        $this->numbers ??= new StandInNumber($this->key());
+        $number = $this->numbers->of((int)$value);
+
+        return match (true) {
+            $number === null => null,
+            is_string($value) => (string)$number,
+            is_float($value) => (float)$number,
+            default => $number,
+        };
     }
 
     private function maskSpansDeep(mixed $value): mixed

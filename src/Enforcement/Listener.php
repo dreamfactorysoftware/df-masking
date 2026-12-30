@@ -20,7 +20,11 @@ use DreamFactory\Core\Masking\Support\Access;
 use DreamFactory\Core\Masking\Support\Activity;
 use DreamFactory\Core\Masking\Support\Caller;
 use DreamFactory\Core\Masking\Support\Catalog;
+use DreamFactory\Core\Masking\Support\EffectiveValues;
+use DreamFactory\Core\Masking\Support\RoleEnforcement;
 use DreamFactory\Core\Masking\Support\Settings;
+use DreamFactory\Core\Masking\Support\Subject;
+use DreamFactory\Core\Utility\TestMark;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -48,8 +52,12 @@ use Illuminate\Support\Facades\Log;
  * of path segments (DreamFactory adds "{table_name}" to the event name only for one or two
  * segments, but serves "_table/customers/1/x" and "_table/customers//x" too).
  *
+ * Which mode applies is RoleEnforcement::mode(): On for a caller who is masked in every mode,
+ * otherwise the mode of the instance (EffectiveValues). Everything below follows it.
+ *
  * Off mode: one settings read (memoized, cached) and return; no context is ever created, so the
- * post-process and final stages return after a WeakMap lookup.
+ * post-process stage returns after a WeakMap lookup and the final stage only notes the answer
+ * (AnsweredFields).
  */
 final class Listener
 {
@@ -63,6 +71,7 @@ final class Listener
     public const EXPRESSION_MESSAGE = 'Expressions are not allowed on tables with masked columns';
     public const WITHHELD_MESSAGE = 'Data Masking could not mask this response, so it was withheld.';
     public const INSERT_MESSAGE = "Masked values can't be inserted. Send real values or leave the field out.";
+    public const SAMPLE_ROWS_MESSAGE = 'include_samples is not available while Data Masking is on. Draft without sample rows.';
     public const EXPORT_MESSAGE = 'Exporting table data needs real-value access. Ask the super admin for a grant, or export without table data.';
 
     /** Database resources whose requests carry table data, by the resource segment of the event name. */
@@ -70,6 +79,7 @@ final class Listener
     private const MASKING_RESOURCE = 'system.data_masking';
     private const BASELINE_RESOURCE = 'system.security_baseline';
     private const PACKAGE_RESOURCE = 'system.package';
+    private const SEMANTIC_RESOURCE = 'system.semantic';
 
     private const READ_VERBS = ['GET', 'HEAD', 'OPTIONS'];
     private const FILTERED_WRITE_VERBS = ['PUT', 'PATCH', 'MERGE', 'DELETE'];
@@ -83,7 +93,8 @@ final class Listener
     private \WeakMap $previewLogged;
     /**
      * @var \WeakMap<object,\ArrayObject> outermost (HTTP) request => dropped items of every
-     *      table request served for it, as list<array{0:int,1:string}> [sequence, item]
+     *      table request served for it, as list<array{0:int,1:string,2:array}> [sequence, item,
+     *      [service id, table, id of the context]]
      */
     private \WeakMap $collectors;
     /** Collector when no HTTP request is bound (console, queue). */
@@ -120,7 +131,7 @@ final class Listener
             return;
         }
 
-        $mode = Settings::mode();
+        $mode = RoleEnforcement::mode();
         if ($mode === 'off') {
             return;
         }
@@ -133,9 +144,15 @@ final class Listener
 
                 return;
             }
+            if ($mode === 'on' && $verb === 'POST' && ($path === self::SEMANTIC_RESOURCE || str_starts_with($path, self::SEMANTIC_RESOURCE . '.'))) {
+                $this->guardSampleRows($request);
+
+                return;
+            }
             $service = str_contains($path, '.') ? (string)strstr($path, '.', true) : $path;
             if ($mode === 'on') {
                 $this->blockAiOnUncovered($service);
+                CachedAnswers::separate($request, $path, $service, Caller::current());
             }
             $ctx = $this->contexts[$request] ?? null;
             if ($ctx === null) {
@@ -171,11 +188,17 @@ final class Listener
     public function onPostProcess(object $event): void
     {
         $this->onResponse($event, false);
+        ApiDescription::annotate($event);
     }
 
     public function onFinal(object $event): void
     {
         $this->onResponse($event, true);
+        $ctx = isset($event->request) && is_object($event->request) ? $this->contexts[$event->request] ?? null : null;
+        if ($ctx !== null) {
+            $ctx->inner = $this->droppedInside($ctx);
+        }
+        AnsweredFields::note($event, $ctx);
     }
 
     // ------------------------------------------------------------------------------ pre-process
@@ -195,6 +218,8 @@ final class Listener
         $path = ($baseline ? 'system/security_baseline' : 'system/data_masking') . ($resource !== '' ? '/' . $resource : '');
         if ($baseline) {
             $text = 'Blocked an attempt to change compliance baselines';
+        } elseif (str_starts_with($resource, 'callers')) {
+            $text = 'Blocked an attempt to change who gets masked values';
         } elseif (str_starts_with($resource, 'access')) {
             $text = 'Blocked an attempt to change access';
         } else {
@@ -226,7 +251,7 @@ final class Listener
             return;
         }
         $caller = Caller::current();
-        if (!self::masksAnyTier($caller)) {
+        if (!self::masksAnything($caller)) {
             return;
         }
         foreach ($payload['service'] as $service => $resources) {
@@ -257,6 +282,20 @@ final class Listener
         }
     }
 
+    /**
+     * Drafting semantic catalog entries with sample rows reads them in-process, without an API
+     * event to mask. df-semantic refuses that in mode On; here the same answer is given to a role
+     * that is masked in every mode.
+     */
+    private function guardSampleRows(object $request): void
+    {
+        $payload = $request->getPayloadData();
+        $value = (is_array($payload) ? $payload['include_samples'] ?? null : null) ?? $request->getParameter('include_samples');
+        if (is_scalar($value) && filter_var($value, FILTER_VALIDATE_BOOLEAN)) {
+            throw new BadRequestException(self::SAMPLE_ROWS_MESSAGE);
+        }
+    }
+
     /** True while DreamFactory's package exporter (POST system/package) is running. */
     private static function isPackageExport(): bool
     {
@@ -279,7 +318,7 @@ final class Listener
             return;
         }
         $caller = Caller::current();
-        if (!$caller->isAi() || ServiceClass::kindOf($service) !== ServiceClass::UNCOVERED) {
+        if (!$caller->isAi() || ServiceClass::kindOf($service) !== ServiceClass::UNCOVERED || !EffectiveValues::live()->applies(Subject::of($caller))) {
             return;
         }
         Activity::logThrottled(
@@ -313,7 +352,7 @@ final class Listener
             if ($target === null) {
                 // DreamFactory answers 404 for a table it does not find either. Should it ever find
                 // one that enforcement could not resolve, a masked caller's data is withheld.
-                if ($mode === 'on' && ServiceClass::kindOf($service) === ServiceClass::COVERED && self::masksAnyTier($caller)) {
+                if ($mode === 'on' && ServiceClass::kindOf($service) === ServiceClass::COVERED && self::masksAnything($caller)) {
                     return new RequestContext(RequestContext::UNRESOLVED, $mode, $service, (int)(ServiceClass::idOf($service) ?? 0), null, [], null, true, $item);
                 }
 
@@ -328,8 +367,8 @@ final class Listener
                 $target->serviceId,
                 $target,
                 $hidden,
-                $target->relations === [] ? null : $this->relationResolver($target, $caller),
-                $hidden !== [] || self::masksAnyTier($caller),
+                $target->relations === [] ? null : $this->relationResolver($target, $caller, $hidden),
+                $hidden !== [] || ($target->relations === [] ? self::masksAnyTier($caller) : self::masksAnything($caller)),
                 $target->table
             );
             $ctx->filterGuard = self::filterGuard($target, $hidden);
@@ -342,9 +381,16 @@ final class Listener
         }
         $serviceId = (int)(ServiceClass::idOf($service) ?? 0);
         $caller = Caller::current();
-        $maskedCaller = self::masksAnyTier($caller);
+        $maskedCaller = self::masksAnything($caller);
         $byColumn = [];
-        if ($maskedCaller) {
+        $shown = [];
+        $who = Subject::of($caller);
+        if (EffectiveValues::live()->hasColumns($who)) {
+            foreach (Policy::forServiceAndCaller($serviceId, $who) as $column => $entry) {
+                $byColumn[$column] = $entry + ['name' => (string)$column];
+            }
+            $shown = self::masksAnyTier($caller) ? array_diff_key(Policy::forService($serviceId), $byColumn) : ['*' => true];
+        } elseif ($maskedCaller) {
             foreach (Policy::forService($serviceId) as $column => $entry) {
                 if (!Access::callerSeesRealValues($caller, $entry['tier'])) {
                     $byColumn[$column] = $entry + ['name' => $column];
@@ -352,7 +398,10 @@ final class Listener
             }
         }
 
-        return new RequestContext(RequestContext::ROUTINE, $mode, $service, $serviceId, null, $byColumn, null, $maskedCaller, $item);
+        $ctx = new RequestContext(RequestContext::ROUTINE, $mode, $service, $serviceId, null, $byColumn, null, $maskedCaller, $item);
+        $ctx->shown = $shown;
+
+        return $ctx;
     }
 
     /**
@@ -447,20 +496,37 @@ final class Listener
      */
     public static function hiddenFor(TableTarget $target, array $masked, Caller $caller): array
     {
+        $who = Subject::of($caller);
+        if (EffectiveValues::live()->hasColumns($who)) {
+            return self::fieldsOf($target, Policy::hiddenFrom($target, $who), static fn (): bool => true);
+        }
+        $sees = [];
+
+        return self::fieldsOf($target, $masked, static function (string $tier) use (&$sees, $caller): bool {
+            return !($sees[$tier] ??= Access::callerSeesRealValues($caller, $tier));
+        });
+    }
+
+    /**
+     * The fields of a table for its masked columns, for the tiers $wanted says yes to.
+     *
+     * @param array<string,array{class:?string,tier:string,format:string,verdict:string}> $masked
+     * @param \Closure(string):bool $wanted
+     * @return array<string,array> lower-cased field name => entry + name/column/type
+     */
+    public static function fieldsOf(TableTarget $target, array $masked, \Closure $wanted): array
+    {
         if ($masked === []) {
             return [];
         }
         $byColumn = $target->fieldsByColumn();
-        $sees = [];
         $hidden = [];
         foreach ($masked as $column => $entry) {
             $field = $byColumn[strtolower((string)$column)] ?? null;
             if ($field === null) {
                 continue; // the column no longer exists
             }
-            $tier = $entry['tier'];
-            $sees[$tier] ??= Access::callerSeesRealValues($caller, $tier);
-            if ($sees[$tier]) {
+            if (!$wanted($entry['tier'])) {
                 continue;
             }
             $hidden[strtolower($field['name'])] = $entry + [
@@ -480,12 +546,24 @@ final class Listener
         return $ordered;
     }
 
-    /** Resolves relation name => policy of its target table (memoized per request). */
-    private function relationResolver(TableTarget $target, Caller $caller): \Closure
+    /** @param array<string,array> $hidden the masked fields of $target */
+    private function relationResolver(TableTarget $target, Caller $caller, array $hidden): \Closure
+    {
+        return self::relationsOf($target, static fn (TableTarget $t): array => self::hiddenFor($t, Policy::effective($t), $caller), $hidden);
+    }
+
+    /**
+     * Resolves relation name => fields of its target table (memoized per request).
+     *
+     * @param \Closure(TableTarget):array $fields
+     * @param array<string,array>|null $hidden the masked fields of $target, to withhold related records
+     *                                         by their link (showsMasked()); null: never
+     */
+    public static function relationsOf(TableTarget $target, \Closure $fields, ?array $hidden = null): \Closure
     {
         $memo = [];
 
-        return function (string $relation) use ($target, $caller, &$memo): ?array {
+        return static function (string $relation) use ($target, $fields, $hidden, &$memo): ?array {
             if (array_key_exists($relation, $memo)) {
                 return $memo[$relation];
             }
@@ -506,11 +584,35 @@ final class Listener
                 return null; // not covered: nothing to mask (AI sessions are blocked there)
             }
 
+            $refHidden = $fields($refTarget);
+
             return $memo[$relation] = [
-                'hidden' => self::hiddenFor($refTarget, Policy::effective($refTarget), $caller),
-                'relations' => $refTarget->relations === [] ? null : $this->relationResolver($refTarget, $caller),
-            ];
+                'hidden' => $refHidden,
+                'relations' => $refTarget->relations === [] ? null : self::relationsOf($refTarget, $fields, $hidden === null ? null : $refHidden),
+            ] + (self::showsMasked($info['link'] ?? [], $hidden ?? [], $refTarget, $refHidden) ? ['withheld' => true] : []);
         };
+    }
+
+    /**
+     * Whether related records are withheld: the link they are read by is masked in the record they belong to and not
+     * in their own table.
+     *
+     * @param array<string,string> $link field of the record => real column of the related table, lower-cased
+     */
+    private static function showsMasked(array $link, array $hidden, TableTarget $refTarget, array $refHidden): bool
+    {
+        $link = array_intersect_key($link, $hidden);
+        if ($link === []) {
+            return false;
+        }
+        $byColumn = $refTarget->fieldsByColumn();
+        foreach ($link as $column) {
+            if (!isset($refHidden[strtolower($byColumn[$column]['name'] ?? $column)])) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function guardRequest(object $request, RequestContext $ctx, ?string $resourceId = null): void
@@ -529,13 +631,14 @@ final class Listener
             }
             $this->guardIdLookup($request, $ctx, $guard, $verb, $params, $resourceId);
             $result = $guard->guardRead($params);
+            $ctx->compared = array_values(array_unique(array_merge($ctx->compared, $result['compared'])));
             if ($result['changed']) {
                 // Never leave the parameters empty: DreamFactory would fall back to the raw query.
                 $request->setParameters($result['params'] !== [] ? $result['params'] : ['fields' => '*']);
                 $new = array_values(array_diff($result['dropped'], $ctx->dropped));
                 $ctx->dropped = array_values(array_unique(array_merge($ctx->dropped, $result['dropped'])));
                 if ($new !== []) {
-                    $this->collect($new);
+                    $this->collect($new, $ctx);
                     $this->logDropped($ctx, $new);
                 }
             }
@@ -622,8 +725,9 @@ final class Listener
         $dropped = array_map(fn ($name) => 'filter:' . $name, $unknown);
         $new = array_values(array_diff($dropped, $ctx->dropped));
         $ctx->dropped = array_values(array_unique(array_merge($ctx->dropped, $dropped)));
+        $ctx->unknownId = true;
         if ($new !== []) {
-            $this->collect($new);
+            $this->collect($new, $ctx);
             $this->logDropped($ctx, $new);
         }
         // DreamFactory's own "not found" answers (BaseDbTableResource / df-sqldb), with the id
@@ -848,7 +952,7 @@ final class Listener
                 $ctx->keepIdentifiers(),
                 $ctx->kind === RequestContext::TABLE
                     ? fn (array $records) => $masker->maskTable($records, $ctx->hidden, $ctx->relations)
-                    : fn (array $records) => $masker->maskRoutine($records, $ctx->hidden),
+                    : fn (array $records) => $masker->maskRoutine($records, $ctx->hidden, 0, $ctx->shown),
                 self::wrapper(),
                 self::operation($request, $ctx),
                 self::callerIdentifiers($request)
@@ -856,15 +960,17 @@ final class Listener
         } elseif ($ctx->kind === RequestContext::ROUTINE) {
             // From what was masked, not from whether the output changed: a masked key holding
             // null must still be reported.
-            [$new, $hit] = $masker->maskRoutineReporting($content, $ctx->hidden);
+            [$new, $hit] = $masker->maskRoutineReporting($content, $ctx->hidden, $ctx->shown);
             $present = $hit ? ['*'] : [];
         } else {
-            [$new, $present] = $masker->maskTableReporting($content, $ctx->hidden, $ctx->relations, self::asListIds($request, $ctx));
+            [$new, $present] = $masker->maskTableReporting($content, $ctx->hidden, $ctx->relations, self::asListIds($request, $ctx->target));
         }
+        $ctx->maskedNames = array_values(array_unique(array_merge($ctx->maskedNames, $present)));
 
         $headers = [];
         if ($present !== []) {
             $headers[self::HEADER_MASKED_FIELDS] = Headers::names($present);
+            McpMaskedFields::note(Caller::current(), $ctx->service, $ctx->resourceName, $present);
         }
         $dropped = $this->droppedFor($ctx);
         if ($dropped !== []) {
@@ -894,7 +1000,7 @@ final class Listener
         if ((int)$response->getStatusCode() >= 400) {
             return;
         }
-        $names = $this->responseMasker()->presentHidden($response->getContent(), $ctx->hidden, $ctx->relations, self::asListIds($request, $ctx));
+        $names = $this->responseMasker()->presentHidden($response->getContent(), $ctx->hidden, $ctx->relations, self::asListIds($request, $ctx->target));
         if ($names === []) {
             return;
         }
@@ -904,13 +1010,15 @@ final class Listener
         $this->previewLogged[$ctx] = true;
         $target = $ctx->service . '.' . $ctx->resourceName;
         $n = count($names);
+        $test = self::testBy();
         Activity::logThrottled(
-            'preview|' . self::callerKey() . '|' . $target,
+            'preview|' . ($test ?? '') . self::callerKey() . '|' . $target,
             3600,
             'preview',
             'Would mask ' . $n . ' column' . ($n === 1 ? '' : 's'),
             $target,
-            ['columns' => $names]
+            ['columns' => $names] + ($test === null ? [] : ['test' => true]),
+            $test
         );
     }
 
@@ -996,7 +1104,26 @@ final class Listener
             default => 'Conditions on a masked column matched no rows',
         };
         $target = $ctx->service . '.' . $ctx->resourceName . ($first !== null ? '.' . $first : '');
-        Activity::logThrottled('dropped|' . self::callerKey() . '|' . $target . '|' . implode(',', $dropped), 600, 'blocked', $text, $target, ['dropped' => $dropped]);
+        $test = self::testBy();
+        Activity::logThrottled('dropped|' . ($test ?? '') . self::callerKey() . '|' . $target . '|' . implode(',', $dropped), 600, 'blocked', $text, $target,
+            ['dropped' => $dropped] + ($test === null ? [] : ['test' => true]), $test);
+    }
+
+    /**
+     * Who made a test call from the admin interface, for the activity log: "Test by Alex", or
+     * "Test with API key: Dashboard" where only the key came along. null: this is no test.
+     */
+    private static function testBy(): ?string
+    {
+        $http = app()->bound('request') ? app('request') : null;
+        if (!$http instanceof \Illuminate\Http\Request
+            // By the mark the server issues; a df-core that has none has no tests either.
+            || !class_exists(TestMark::class) || !TestMark::isTest($http)) {
+            return null;
+        }
+        $caller = Caller::current();
+
+        return ($caller->userId() === null ? 'Test with ' : 'Test by ') . $caller->label();
     }
 
     private function logRefused(RequestContext $ctx, string $why, string $text, ?string $column = null): void
@@ -1026,16 +1153,36 @@ final class Listener
     }
 
     /** @param list<string> $items "filter:ssn", ... */
-    private function collect(array $items): void
+    private function collect(array $items, RequestContext $ctx): void
     {
         $collector = $this->collector();
+        $from = [$ctx->serviceId, (string)$ctx->target?->table, spl_object_id($ctx)];
         foreach ($items as $item) {
-            $collector->append([++$this->collectSeq, $item]);
+            $collector->append([++$this->collectSeq, $item, $from]);
         }
         if ($collector->count() > 1000) {
             // Long-running processes without an HTTP request: keep the newest items only.
             $collector->exchangeArray(array_slice($collector->getArrayCopy(), -500));
         }
+    }
+
+    /**
+     * What internal requests made while this one was served dropped, and in which table.
+     *
+     * @return list<array{0:int,1:string,2:string}>
+     */
+    private function droppedInside(RequestContext $ctx): array
+    {
+        $out = [];
+        if ($this->collectSeq > $ctx->collectFrom) {
+            foreach ($this->collector() as [$seq, $item, [$serviceId, $table, $context]]) {
+                if ($seq > $ctx->collectFrom && $context !== spl_object_id($ctx)) {
+                    $out[] = [$serviceId, $table, $item];
+                }
+            }
+        }
+
+        return $out;
     }
 
     /**
@@ -1081,6 +1228,12 @@ final class Listener
         return 'u' . ($c->userId() ?? '-') . ':r' . ($c->roleId() ?? '-') . ':a' . ($c->appId() ?? '-') . ':' . ($c->isAi() ? 'ai' : 'h');
     }
 
+    /** Any tier, or single columns. */
+    private static function masksAnything(Caller $caller): bool
+    {
+        return self::masksAnyTier($caller) || EffectiveValues::live()->masksColumns(Subject::of($caller));
+    }
+
     private static function masksAnyTier(Caller $caller): bool
     {
         foreach (Catalog::tiers() as $tier) {
@@ -1093,7 +1246,7 @@ final class Listener
     }
 
     /** @return list<string>|null lower-cased id fields when the response is an as_list */
-    private static function asListIds(object $request, RequestContext $ctx): ?array
+    public static function asListIds(object $request, ?TableTarget $target): ?array
     {
         if (!$request->getParameterAsBool('as_list')) {
             return null;
@@ -1103,7 +1256,7 @@ final class Listener
             return array_map(fn ($f) => strtolower(trim($f)), explode(',', $idField));
         }
 
-        return $ctx->target?->primaryKey ?? [];
+        return $target?->primaryKey ?? [];
     }
 
     /**
@@ -1139,7 +1292,7 @@ final class Listener
         ]];
     }
 
-    private static function wrapper(): string
+    public static function wrapper(): string
     {
         try {
             $wrapper = config('df.resources_wrapper', 'resource');

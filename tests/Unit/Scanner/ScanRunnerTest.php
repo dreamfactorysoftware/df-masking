@@ -110,7 +110,7 @@ final class ScanRunnerTest extends TestCase
         $activity = DB::table(Tables::ACTIVITY)->orderBy('id')->get();
         $texts = $activity->pluck('text')->all();
         $this->assertContains('Scan finished: 24 columns in 1 database', $texts);
-        $this->assertContains('Masking set to Preview after the first scan', $texts);
+        $this->assertContains('New keys get real values after the first scan', $texts);
         $this->assertTrue($summary['mode_switched']);
         Settings::flush();
         $this->assertSame('preview', Settings::mode());
@@ -207,7 +207,7 @@ final class ScanRunnerTest extends TestCase
         $activity = DB::table(Tables::ACTIVITY)->where('text', 'Scan started to apply a value rule')->first();
         $this->assertSame('scan', $activity->kind);
         $scan = DB::table(Tables::SCAN)->orderByDesc('id')->first();
-        $this->assertSame(['rule_id' => $rule['id'], 'scan_id' => (int)$scan->id], json_decode($activity->meta, true));
+        $this->assertSame(['rule_id' => $rule['id'], 'scan_id' => (int)$scan->id], array_diff_key(json_decode($activity->meta, true), ['origin' => 1, 'trace' => 1]));
         $this->assertSame($activity->actor, $scan->triggered_by, 'started on behalf of the admin who added the rule');
         $this->assertSame([], ScanLauncher::dueRequests());
     }
@@ -421,5 +421,39 @@ final class ScanRunnerTest extends TestCase
         $row = DB::table(Tables::SCAN)->where('id', $id)->first();
         $this->assertSame(['done', getmypid()], [$row->status, (int) $row->pid]);
         $this->assertSame(1, DB::table(Tables::SCAN)->count());
+    }
+
+    /** What a scan logs belongs to whoever started it; a scan nobody asked for is the system's. */
+    public function testTheActivityOfAScanNamesWhoStartedIt(): void
+    {
+        $state = ScanState::create(null, 'Alex Admin');
+        DB::table(Tables::SCAN)->where('id', $state->id)->update(['triggered_by_id' => 42]);
+        (new ScanRunner())->run(null, $state->id);
+        $rows = DB::table(Tables::ACTIVITY)->orderBy('id')->get(['kind', 'text', 'actor', 'actor_id']);
+        $this->assertStringStartsWith('Scan finished', $rows[0]->text);
+        $this->assertSame('New keys get real values after the first scan', $rows[1]->text);
+        foreach ($rows as $row) {
+            $this->assertSame(['Alex Admin', 42], [$row->actor, (int)$row->actor_id]);
+        }
+        $this->assertSame(['Alex Admin', 42], ScanState::starter());
+
+        $state = ScanState::create(null, Activity::SYSTEM);
+        (new ScanRunner())->run(null, $state->id);
+        $last = DB::table(Tables::ACTIVITY)->orderByDesc('id')->first();
+        $this->assertSame([Activity::SYSTEM, null], [$last->actor, $last->actor_id]);
+    }
+
+    /** A scan notes why it could not check a column, also in a table without rows. */
+    public function testTheScanNotesWhatItCouldNotCheck(): void
+    {
+        $ddl = ['CREATE TABLE "parts" ("id" integer primary key, "color" varchar(20), "remark" varchar(20), "shape" varchar(20))', 'CREATE TABLE "empty" ("color" varchar(20))'];
+        $rows = array_map(static fn (int $i) => ['id' => $i, 'color' => "red$i", 'remark' => $i < 4 ? "r$i" : null, 'shape' => null], range(1, 30));
+        Harness::addService('stock', Harness::sqlite($ddl, ['parts' => $rows]), 'sqlite');
+        Coverage::forget();
+        PolicyVersion::bump();
+        (new ScanRunner())->run('stock');
+        $why = fn (string $table, string $column) => \DreamFactory\Core\Masking\Scanner\ScanVerdict::unchecked($this->col($table, $column, 'stock')->evidence);
+        $this->assertSame(['key_column', null, 'few_values', 'no_values', 'no_values'],
+            [$why('parts', 'id'), $why('parts', 'color'), $why('parts', 'remark'), $why('parts', 'shape'), $why('empty', 'color')]);
     }
 }

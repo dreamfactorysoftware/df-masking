@@ -136,7 +136,9 @@ final class ConsoleTest extends TestCase
         $this->assertStringContainsString('Masking is already On; leaving it On (use df:masking mode preview to lower it).', $out);
         $this->assertStringContainsString('4/4 Masking mode: On.', $out);
         $this->assertStringNotContainsString('Next:', $out, 'nothing to review and already On: no next step');
-        $this->assertSame(0, DB::table(Tables::ACTIVITY)->where('kind', 'mode')->where('text', 'like', '%Preview%')->where('actor', 'Command line')->count());
+        // The first scan, started on the command line, is the only thing that set Preview.
+        $preview = DB::table(Tables::ACTIVITY)->where('kind', 'mode')->where('text', 'like', 'New keys get%')->get(['text', 'actor'])->map(fn ($r) => (array)$r)->all();
+        $this->assertSame([['text' => 'New keys get real values after the first scan', 'actor' => 'Command line']], $preview);
     }
 
     public function testSetupRaisesTheModeAndPointsToTheRealNextStep(): void

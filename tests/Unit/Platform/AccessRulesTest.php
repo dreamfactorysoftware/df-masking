@@ -224,8 +224,8 @@ final class AccessRulesTest extends TestCase
         $this->assertSame([1, 2], array_column($access['admins']['available'], 'admin_id'));
         $this->assertSame([['admin_id' => 1, 'name' => 'Alex Admin', 'email' => 'alex@example.com', 'expires_at' => null]], $access['admins']['grants']);
         $this->assertSame([
-            ['role_id' => 2, 'name' => 'billing', 'enabled' => false, 'scope' => 'except_restricted'],
-            ['role_id' => 1, 'name' => 'support', 'enabled' => false, 'scope' => 'except_restricted'],
+            ['role_id' => 2, 'name' => 'billing', 'enabled' => false, 'scope' => 'except_restricted', 'enforce' => false, 'enforce_ai' => false, 'apply_always' => false, 'set_by_turn_on' => false],
+            ['role_id' => 1, 'name' => 'support', 'enabled' => false, 'scope' => 'except_restricted', 'enforce' => false, 'enforce_ai' => false, 'apply_always' => false, 'set_by_turn_on' => false],
         ], $access['roles']);
         $this->assertSame('none', $access['admins']['mode']);
         $this->assertSame('masked', $access['ai']);

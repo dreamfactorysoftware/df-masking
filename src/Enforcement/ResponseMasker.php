@@ -49,8 +49,9 @@ final class ResponseMasker
 
     /**
      * @param array<string,array{class:?string,format:string}> $hidden lower-cased field => entry
-     * @param \Closure|null $relations fn(string $lowerRelationName): ?array{hidden:array,relations:?\Closure}
-     *                                 null when the key is not a relation of this table
+     * @param \Closure|null $relations fn(string $lowerRelationName): ?array{hidden:array,relations:?\Closure,withheld?:bool}
+     *                                 null when the key is not a relation of this table; withheld: the
+     *                                 link is masked in this table and not in the related one
      * @param list<string>|null $asListIds lower-cased id fields when the response is an as_list
      *                                     (a list of id values instead of records)
      */
@@ -176,6 +177,10 @@ final class ResponseMasker
             if ($target === null) {
                 continue;
             }
+            if ($target['withheld'] ?? false) {
+                $found[$prefix . $info['key']] = true;
+                continue;
+            }
             $this->presentInList($info['records'] ?? [], $target['hidden'], $target['relations'] ?? null, $prefix . $info['key'] . '.', $depth + 1, $found);
         }
     }
@@ -202,6 +207,14 @@ final class ResponseMasker
             if ($target === null) {
                 continue;
             }
+            if (($target['withheld'] ?? false) && $value !== []) {
+                // As DreamFactory answers it when there are none: an empty list, or null for a single record.
+                $record[$key] = array_is_list($value) ? [] : null;
+                if ($this->seen !== null) {
+                    $this->seen[$prefix . $key] = true;
+                }
+                continue;
+            }
             $record[$key] = array_is_list($value)
                 ? $this->maskList($value, $target['hidden'], $target['relations'] ?? null, null, $depth + 1, $prefix . $key . '.')
                 : $this->maskRecord($value, $target['hidden'], $target['relations'] ?? null, $depth + 1, $prefix . $key . '.');
@@ -217,11 +230,11 @@ final class ResponseMasker
      *
      * @return array{0:mixed,1:bool} masked content, masked anything
      */
-    public function maskRoutineReporting(mixed $content, array $byColumn): array
+    public function maskRoutineReporting(mixed $content, array $byColumn, array $shown = []): array
     {
         $this->routineHit = false;
         try {
-            $masked = $this->maskRoutine($content, $byColumn);
+            $masked = $this->maskRoutine($content, $byColumn, 0, $shown);
 
             return [$masked, $this->routineHit];
         } finally {
@@ -233,10 +246,14 @@ final class ResponseMasker
      * Best-effort masking of stored procedure / function output.
      *
      * @param array<string,array{class:?string,format:string}> $byColumn lower-cased column name => entry
+     * @param array<string,mixed> $shown lower-cased names whose text is left as it is; '*': every other
      */
-    public function maskRoutine(mixed $content, array $byColumn, int $depth = 0): mixed
+    public function maskRoutine(mixed $content, array $byColumn, int $depth = 0, array $shown = []): mixed
     {
         if (is_string($content)) {
+            if (isset($shown['*'])) {
+                return $content;
+            }
             $masked = $this->masker->maskSpans($content);
             if ($this->routineHit === false && $masked !== $content) {
                 $this->routineHit = true;
@@ -257,8 +274,8 @@ final class ResponseMasker
             } elseif ($entry !== null && is_array($value) && array_is_list($value) && $value !== [] && !is_array($value[0])) {
                 // a column of values (e.g. an OUT parameter returned as a list)
                 $content[$key] = array_map(fn ($v) => $this->masker->mask($v, (string)($entry['class'] ?? ''), $entry['format']), $value);
-            } elseif (is_array($value) || is_string($value)) {
-                $content[$key] = $this->maskRoutine($value, $byColumn, $depth + 1);
+            } elseif (is_array($value) || (is_string($value) && !(is_string($key) && isset($shown[strtolower($key)])))) {
+                $content[$key] = $this->maskRoutine($value, $byColumn, $depth + 1, $shown);
             }
         }
 

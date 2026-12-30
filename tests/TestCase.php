@@ -2,11 +2,16 @@
 
 namespace DreamFactory\Core\Masking\Tests;
 
+use DreamFactory\Core\Enums\LicenseLevel;
+use DreamFactory\Core\Masking\Scanner\ScanVerdict;
 use DreamFactory\Core\Masking\Support\Access;
 use DreamFactory\Core\Masking\Support\Caller;
+use DreamFactory\Core\Masking\Support\ColumnFormats;
 use DreamFactory\Core\Masking\Support\Coverage;
 use DreamFactory\Core\Masking\Support\Formats;
+use DreamFactory\Core\Masking\Support\License;
 use DreamFactory\Core\Masking\Support\PolicyVersion;
+use DreamFactory\Core\Masking\Support\RoleEnforcement;
 use DreamFactory\Core\Masking\Support\Settings;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Config\Repository;
@@ -68,6 +73,8 @@ abstract class TestCase extends BaseTestCase
         $this->app = $app;
         self::registerFacadeAliases();
 
+        // A Gold instance, whichever bootstrap file PHPUnit runs with (see tests/bootstrap.php).
+        License::resolveUsing(static fn () => LicenseLevel::GOLD);
         $this->createDreamFactoryStubTables();
         $this->runPackageMigrations();
         $this->forgetMemos();
@@ -111,6 +118,9 @@ abstract class TestCase extends BaseTestCase
         Formats::forget();
         Coverage::forget();
         Caller::forget();
+        ScanVerdict::forget();
+        RoleEnforcement::forget();
+        ColumnFormats::forget();
     }
 
     protected function db(): \Illuminate\Database\Connection
@@ -141,6 +151,23 @@ abstract class TestCase extends BaseTestCase
         $schema->create('role', function ($t) {
             $t->increments('id');
             $t->string('name', 64)->unique();
+            $t->boolean('is_active')->default(true);
+        });
+        $schema->create('app', function ($t) {
+            $t->increments('id');
+            $t->string('name', 64)->unique();
+            $t->string('api_key')->nullable();
+            $t->boolean('is_active')->default(true);
+            $t->unsignedInteger('role_id')->nullable();
+            $t->unsignedInteger('created_by_id')->nullable();
+        });
+        $schema->create('role_service_access', function ($t) {
+            $t->increments('id');
+            $t->unsignedInteger('role_id');
+            $t->unsignedInteger('service_id')->nullable();
+            $t->string('component')->nullable();
+            $t->unsignedInteger('verb_mask')->default(0);
+            $t->unsignedInteger('requestor_mask')->default(0);
         });
         $schema->create('user_to_app_to_role', function ($t) {
             $t->increments('id');

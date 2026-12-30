@@ -108,6 +108,15 @@ final class Catalog
         'free_text_pii' => 'Free text with personal data',
     ];
 
+    /** Classes that go together in an answer: the same number of a person can be either. */
+    public const GROUPS = [
+        'government' => [
+            'label' => 'Government numbers',
+            'classes' => ['national_id', 'tax_id'],
+            'note' => 'The tax number of a person can be the social security number.',
+        ],
+    ];
+
     private const TIER_LABELS = [
         'restricted' => 'Restricted',
         'identity' => 'Identity',
@@ -120,6 +129,9 @@ final class Catalog
         'last4' => 'Last 4',
         'initial' => 'First letter',
         'year' => 'Year only',
+        'year_month' => 'Year and month',
+        'year_iso' => 'Year, as 2024',
+        'number' => 'Number',
         'token' => 'Token',
         'null' => 'Null',
         'span' => 'Detected spans',
@@ -193,6 +205,18 @@ final class Catalog
         return self::TIERS;
     }
 
+    /** The group a class is shown in, null when it stands alone. */
+    public static function groupOf(?string $class): ?string
+    {
+        foreach (self::GROUPS as $id => $group) {
+            if (in_array($class, $group['classes'], true)) {
+                return $id;
+            }
+        }
+
+        return null;
+    }
+
     public static function tierOf(string $classId): ?string
     {
         return self::index()[$classId]['tier'] ?? null;
@@ -247,7 +271,7 @@ final class Catalog
     public static function label(?string $classId): string
     {
         if ($classId === null) {
-            return 'Not sensitive';
+            return 'Not personal';
         }
 
         return self::LABELS[$classId] ?? $classId;

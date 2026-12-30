@@ -27,6 +27,9 @@ final class ApplyTest extends TestCase
     /** Must never appear in any output: stands in for a sampled data value. */
     private const SENTINEL = 'SENTINEL-4111-1111-1111-1111';
 
+    /** @var array<string,object> service instances by name; services not listed cannot be built */
+    public static array $instances = [];
+
     /** @var list<string> actors the stubbed scan starter was called with */
     private array $scansStarted = [];
 
@@ -46,7 +49,7 @@ final class ApplyTest extends TestCase
         $this->app->instance('df.service', new class {
             public function getService(string $name): object
             {
-                throw new \RuntimeException('no service instances in this harness');
+                return ApplyTest::$instances[$name] ?? throw new \RuntimeException('no service instances in this harness');
             }
 
             public function getServiceType(string $type): ?object
@@ -98,6 +101,7 @@ final class ApplyTest extends TestCase
     protected function tearDown(): void
     {
         BaselineService::$scanStarter = null;
+        self::$instances = [];
         parent::tearDown();
     }
 
@@ -137,7 +141,7 @@ final class ApplyTest extends TestCase
         ]);
         DB::table(Tables::ACTIVITY)->insert([
             'created_at' => $now, 'actor' => 'Alex Admin', 'kind' => 'decision',
-            'text' => 'Marked not sensitive', 'target' => 'crm.patients.ssn',
+            'text' => 'Marked not personal', 'target' => 'crm.patients.ssn',
         ]);
         // The instance has been scanned once (the columns above came from that scan).
         DB::table(Tables::SCAN)->insert([
@@ -182,7 +186,7 @@ final class ApplyTest extends TestCase
 
         $result = BaselineService::apply('hipaa');
 
-        $this->assertSame($detail['changes'], $result['applied'], 'Apply changed exactly what changes listed');
+        $this->assertSame(array_map(static fn (array $c) => ['id' => $c['id'], 'text' => $c['text']], $detail['changes']), $result['applied'], 'Apply changed exactly what changes listed');
         $this->assertSame([], $result['changes'], 'nothing left to change');
         $this->assertTrue($result['adopted']);
         $this->assertNotNull($result['adopted_at']);
@@ -225,7 +229,7 @@ final class ApplyTest extends TestCase
         $this->assertSame(['baseline', 'mode'], $activity->pluck('kind')->all());
         $this->assertSame('Applied the HIPAA baseline (8 changes)', $activity[0]->text);
         $this->assertSame('hipaa', $activity[0]->target);
-        $this->assertSame('Masking set to Preview by the HIPAA baseline', $activity[1]->text);
+        $this->assertSame('New keys get real values by the HIPAA baseline', $activity[1]->text);
     }
 
     public function testApplyIsIdempotentAndKeepsAdoption(): void
@@ -263,7 +267,8 @@ final class ApplyTest extends TestCase
         // Formats, grants, roles, AI and admins are already strict enough; only PCI's rules remain.
         $this->assertSame(['rule:0', 'rule:1', 'rule:2', 'rule:3'], array_column($pci['changes'], 'id'));
         $applied = BaselineService::apply('pci_dss');
-        $this->assertSame($pci['changes'], $applied['applied']);
+        $this->assertSame(array_map(static fn (array $c) => ['id' => $c['id'], 'text' => $c['text']], $pci['changes']), $applied['applied']);
+        $this->assertSame([0, 0, 0, 0], array_column($pci['changes'], 'matches'), 'no column has such a name');
         $this->assertSame(7, DB::table(Tables::RULE)->count());
         $this->assertSame(['hipaa', 'pci_dss'], BaselineService::adoptedIds());
         $this->assertSame(8, BaselineService::effectiveGrantMaxHours());
@@ -275,7 +280,8 @@ final class ApplyTest extends TestCase
         $list = BaselineService::list();
         $this->assertSame(['hipaa', 'pci_dss', 'glba', 'cjis', 'gdpr', 'soc2', 'iso27001'], array_column($list, 'id'));
         foreach ($list as $row) {
-            $this->assertSame(['id', 'name', 'vertical', 'frameworks', 'summary', 'adopted', 'adopted_at', 'score'], array_keys($row));
+            $this->assertSame(['id', 'name', 'vertical', 'frameworks', 'summary', 'adopted', 'adopted_at', 'chosen', 'score'], array_keys($row));
+            $this->assertSame($row['adopted'], $row['chosen'], 'nobody chose one: the one applied last');
             $this->assertSame($row['id'] === 'gdpr', $row['adopted']);
             $this->assertSame(
                 $row['score']['pass'] + $row['score']['fail'] + $row['score']['manual'],
@@ -394,8 +400,9 @@ final class ApplyTest extends TestCase
         $this->assertTrue($report['baseline']['adopted']);
         $this->assertMatchesRegularExpression('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/', $report['generated_at']);
         $this->assertSame(['masked' => 1, 'review' => 1, 'clear' => 2, 'columns' => 4], $report['masking']['inventory']['totals']);
-        $this->assertSame(['kept_masked' => 0, 'marked_not_sensitive' => 1], $report['masking']['inventory']['admin_decisions']);
+        $this->assertSame(['kept_masked' => 0, 'marked_not_sensitive' => 1, 'sample_data' => 0], $report['masking']['inventory']['admin_decisions']);
         $this->assertSame('crm', $report['masking']['inventory']['services'][0]['service']);
+        $this->assertFalse($report['masking']['inventory']['services'][0]['empty'], 'it has columns');
         $classes = array_column($report['masking']['inventory']['classes'], null, 'class');
         $this->assertSame(1, $classes['date_of_birth']['masked']);
         $this->assertSame(1, $classes['free_text_pii']['review']);
@@ -422,6 +429,126 @@ final class ApplyTest extends TestCase
         $rows = array_map(fn ($l) => str_getcsv($l, ',', '"', ''), $lines);
         $this->assertSame('masking.mode', $rows[1][2]);
         $this->assertSame('45 CFR 164.502(b); 45 CFR 164.514(d)', $rows[1][6]);
+    }
+
+    /** The list, the detail and both exports are built from the same evaluation, in every mode. */
+    public function testACheckHasOneStatusEverywhereInEveryMode(): void
+    {
+        BaselineService::apply('hipaa');
+        $statuses = [];
+        foreach (['off', 'preview', 'on'] as $mode) {
+            Settings::set(Settings::MODE, $mode);
+            Settings::flush();
+            $list = array_column(BaselineService::list(), null, 'id');
+            foreach (array_keys($list) as $id) {
+                $detail = BaselineService::detail($id);
+                $report = BaselineService::report($id);
+                $this->assertSame($detail['score'], $list[$id]['score'], "$id $mode");
+                $this->assertSame($detail['score'], $report['score'], "$id $mode");
+                $expected = array_column($detail['controls'], 'status', 'id');
+                $this->assertSame($expected, array_column($report['controls'], 'status', 'id'), "$id $mode");
+                $this->assertSame(array_column($detail['controls'], 'detail', 'id'), array_column($report['controls'], 'detail', 'id'));
+                $csv = [];
+                foreach (array_slice(explode("\n", trim(Report::csv($report))), 1) as $line) {
+                    $row = str_getcsv($line, ',', '"', '');
+                    $csv[$row[2]] = $row[4];
+                }
+                $this->assertSame($expected, $csv, "$id $mode CSV");
+                $this->assertSame($mode, $report['masking']['mode']);
+                $this->assertSame($mode === 'on', $report['masking']['in_force']);
+                $this->assertSame($mode === 'on', $report['access']['in_force']);
+                if ($id === 'hipaa') {
+                    $statuses[$mode] = $expected;
+                }
+            }
+        }
+        foreach (['masking.format', 'access.ai', 'access.admins_all', 'access.grant_expiry', 'access.roles_restricted'] as $check) {
+            $this->assertSame(['off' => 'fail', 'preview' => 'fail', 'on' => 'pass'],
+                array_map(fn (array $s) => $s[$check], $statuses), $check);
+        }
+    }
+
+    private function sqliteService(int $id, string $name, string $file): void
+    {
+        DB::table('service')->insert(['id' => $id, 'name' => $name, 'label' => ucfirst($name), 'type' => 'sqlite', 'is_active' => true, 'created_date' => now()->subDay()]);
+        self::$instances[$name] = new class ($file) extends \DreamFactory\Core\SqlDb\Services\SqlDb {
+            public function __construct(string $file)
+            {
+                $this->config = ['driver' => 'sqlite', 'database' => $file];
+            }
+
+            public function __destruct()
+            {
+            }
+
+            public function getConnection()
+            {
+                throw new \LogicException('evaluating a baseline must not connect to a database');
+            }
+        };
+    }
+
+    public function testADatabaseWithoutTablesIsNothingToScan(): void
+    {
+        $this->forgetScans();
+        DB::table('service')->delete();
+        $dir = sys_get_temp_dir() . '/dm_baseline_' . bin2hex(random_bytes(6));
+        mkdir($dir);
+        $file = "$dir/local.sqlite";
+        try {
+            $this->sqliteService(7, 'local', $file);
+            \DreamFactory\Core\Masking\Support\Coverage::forget();
+            $check = function (): array {
+                \DreamFactory\Core\Masking\Support\Coverage::forget();
+                $detail = BaselineService::detail('hipaa');
+
+                return array_column($detail['controls'], 'status', 'id');
+            };
+
+            // No file yet: nothing to scan, and looking does not create it.
+            $this->assertTrue(State::capture()->covered[0]['empty']);
+            $this->assertSame('na', $check()['masking.scanned']);
+            $this->assertSame('na', $check()['masking.review']);
+            $this->assertSame('na', $check()['masking.classes']);
+            $this->assertFileDoesNotExist($file);
+            $report = BaselineService::report('hipaa');
+            $this->assertTrue($report['masking']['inventory']['services'][0]['empty']);
+            touch($file);
+            $this->assertSame('na', $check()['masking.scanned'], 'an empty file has no tables');
+
+            // Not a database without tables: stored columns, or a scan that could not read it.
+            DB::table(Tables::COLUMN)->insert(['service_id' => 7] + $this->column('notes', 'body', 'clear', null, 'detected', null));
+            $this->assertFalse(State::capture()->covered[0]['empty'], 'columns are stored for it');
+            $this->assertFalse(BaselineService::report('hipaa')['masking']['inventory']['services'][0]['empty']);
+            DB::table(Tables::COLUMN)->delete();
+            $now = now();
+            DB::table(Tables::SCAN)->insert(['service_id' => 7, 'status' => 'failed', 'progress' => 0, 'columns_total' => 0, 'columns_done' => 0,
+                'started_at' => $now, 'finished_at' => $now, 'error' => 'Could not connect (SQLSTATE 08006)', 'triggered_by' => 'x', 'created_at' => $now, 'updated_at' => $now]);
+            $this->assertFalse(State::capture()->covered[0]['empty'], 'the last scan could not read it');
+            DB::table(Tables::SCAN)->delete();
+
+            // Nor when the scan history cannot be read: whether a scan ever read it is not known.
+            Schema::rename(Tables::SCAN, 'scan_away');
+            ScanHistory::forget();
+            $local = State::capture()->covered[0];
+            $this->assertSame([true, false], [$local['scan_unknown'], $local['empty']]);
+            Schema::rename('scan_away', Tables::SCAN);
+            ScanHistory::forget();
+            $this->assertTrue(State::capture()->covered[0]['empty'], 'the history can be read again');
+
+            // The first table makes it a database to scan.
+            (new \PDO("sqlite:$file"))->exec('CREATE TABLE patients (id INTEGER, ssn TEXT)');
+            $this->assertFalse(State::capture()->covered[0]['empty']);
+            $this->assertSame('fail', $check()['masking.scanned']);
+            $this->assertSame('fail', $check()['masking.review']);
+
+            // A service that cannot be built is a database to scan too.
+            self::$instances = [];
+            $this->assertFalse(State::capture()->covered[0]['empty']);
+        } finally {
+            @unlink($file);
+            @rmdir($dir);
+        }
     }
 
     public function testCsvNeutralizesFormulas(): void
@@ -599,7 +726,7 @@ final class ApplyTest extends TestCase
         $this->assertSame('1 column waits for review (masked until decided).', $controls['masking.review']['detail']);
         $this->assertSame('/api-security/data-masking?filter=review', $controls['masking.review']['fix']['route']);
         $this->assertSame('fail', $controls['masking.classes']['status']);
-        $this->assertStringContainsString('marked not sensitive', $controls['masking.classes']['detail']);
+        $this->assertStringContainsString('marked not personal', $controls['masking.classes']['detail']);
         // Checks that do not read the scan history are unaffected.
         $this->assertSame('fail', $controls['access.ai']['status']);
         $this->assertSame('AI and MCP sessions see the same values as admins.', $controls['access.ai']['detail']);

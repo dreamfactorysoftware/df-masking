@@ -62,8 +62,8 @@ final class Planner
             $changes[] = [
                 'id' => 'mode',
                 'text' => $target === 'on'
-                    ? ($s->mode === 'preview' ? 'Turn masking on (now Preview).' : 'Turn masking on.')
-                    : 'Set masking to Preview (values unchanged).',
+                    ? ($s->mode === 'preview' ? 'Turn masking on (new keys get real values now).' : 'Turn masking on.')
+                    : 'Get masking ready (values unchanged).',
                 'op' => ['type' => 'mode', 'to' => $target],
             ];
         }

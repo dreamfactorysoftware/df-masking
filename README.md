@@ -18,7 +18,8 @@ This package is the backend: the classifier, the scanner, enforcement, the `syst
 
 Installing the package changes nothing on its own: API responses stay byte-for-byte identical.
 Masking starts **Off**. The first scan that finds columns moves it to **Preview**, unless someone
-already chose a mode. Preview changes no response: the Activity tab records which callers would get
+already chose a mode, or nothing calls the instance yet (see
+[new instances](#new-instances)). Preview changes no response: the Activity tab records which callers would get
 masked values, and from which tables. Values are masked only after an admin turns masking **On**, and
 On is refused until a scan has found columns.
 
@@ -138,16 +139,20 @@ composer remove dreamfactory/df-masking
 php artisan cache:clear
 ```
 
-`migrate:reset --path` rolls back only this package's five migrations. It drops the nine `dm_*`
-tables and removes the five rows from `migrations`. It lists DreamFactory's other migrations as
+`migrate:reset --path` rolls back only this package's migrations. It drops the `dm_*`
+tables and removes their rows from `migrations`. It lists DreamFactory's other migrations as
 "Migration not found" and leaves them alone. If you already removed the package, drop the tables
 (`dm_setting`, `dm_column`, `dm_mask_format`, `dm_rule`, `dm_admin_grant`, `dm_role_access`,
-`dm_activity`, `dm_scan`, `dm_baseline`) and delete the five rows by exact name:
+`dm_activity`, `dm_scan`, `dm_baseline`, `dm_caller_column`, `dm_decider`, `dm_question`,
+`dm_question_link`, `dm_yes`) and delete the rows by exact name:
 
 ```sql
 DELETE FROM migrations WHERE migration IN ('2026_10_29_000001_create_dm_tables',
   '2026_10_29_000003_dm_exact_names_and_scan_failures', '2026_10_29_000004_dm_scan_scope',
-  '2026_10_29_000005_dm_scan_read_services', '2026_10_29_000100_create_dm_baseline_table');
+  '2026_10_29_000005_dm_scan_read_services', '2026_10_29_000100_create_dm_baseline_table',
+  '2026_12_25_000001_dm_decision_reason', '2026_12_26_000001_dm_role_enforce', '2026_12_27_000001_dm_callers',
+  '2026_12_28_000001_dm_caller_column', '2026_12_28_000002_dm_format_chosen', '2026_12_29_000001_dm_caller_column_format',
+  '2026_12_29_000002_dm_decisions', '2026_12_29_000003_dm_later_columns');
 ```
 
 Then run `php artisan cache:clear`. Leaving a row behind makes a later reinstall skip that
@@ -191,6 +196,10 @@ Off, requests and response bodies are unchanged.
   `(id IS NULL) AND (id IS NOT NULL)`. This covers every spelling of the column (`customers.ssn`,
   `` `ssn` ``, `[ssn]`, `SSN`), `having`, and the filters DreamFactory uses to read related records.
   Look records up by id or by a column that is not masked.
+- **Numeric keys** come back as a stand-in number (format `number`): negative, within the size of a
+  signed column of its type, and the same for the same value in every table and answer. Records can be joined on it in
+  the app. In a request it stands for no record: a filter, an id in the path or `ids` with a stand-in finds
+  nothing. A filter with the stored number follows the rules above.
 - **Sorting, grouping and functions in `fields`** on masked columns are left out of the request, and
   the response is 200. This covers `MAX(DISTINCT ssn)`, `MAX(ssn) AS m` and the other spellings above.
   DreamFactory used to answer 400 to some of these.
@@ -207,7 +216,8 @@ Off, requests and response bodies are unchanged.
   not get the same 400. Data Masking never rewrites a write's filter, because that could change
   other rows.
 - **Updates** (PUT, PATCH, MERGE) treat masked values sent back as unchanged.
-- **Inserts** (POST) that contain masked values (bullets, or tokens of the column's class) get 400
+- **Inserts** (POST) that contain masked values (bullets, tokens of the column's class, or negative numbers for a
+  key with stand-in numbers) get 400
   `Masked values can't be inserted. Send real values or leave the field out.` A null is a real null and
   is inserted.
 - **Database errors** that can carry row data become
@@ -237,6 +247,11 @@ DreamFactory reads no `having` parameter at all; the string form is still checke
 connector reads it.
 
 ### Headers
+
+An MCP client gets the masked fields with the result of a tool, not in a header of the REST call behind it:
+`result._meta["dreamfactory/masked_fields"]` is a list of `{service, table, fields}`. It is missing when no
+field was masked, and when the MCP server streams its answer. The header `X-DreamFactory-Masked-Fields` of
+the MCP answer has the same names as `service.table.field`.
 
 Data Masking decides on the server what each caller gets, from the mode and from who is calling. It
 reads no request header of its own, and nothing a client sends can turn masking off. In mode On it
@@ -311,7 +326,7 @@ IBAN mod-97, email syntax, phone shapes, identifiers inside short or long free t
 |---|---|---|---|
 | 70 or more | `masked` | masked | masked |
 | 40 to 69 | `review` | to review | masked until an admin decides (fails closed) |
-| below 40 | `clear` | not sensitive | not masked |
+| below 40 | `clear` | not personal | not masked |
 
 These bands apply when values were sampled. A column classified from its name alone (warehouses
 scanned without `--sample`, and new columns before their first scan) is masked at 70 or more and to
@@ -328,7 +343,25 @@ A column with an IP name (`x_forwarded_for`) in which free-text detection finds 
 (`unknown, 203.0.113.7`) is classed as IP address, not Free text, and masked with the IP address
 format; by default the token hides the whole value. Lists made only of addresses
 (`203.0.113.7, 198.51.100.4`) are detected the same way in such columns; under other names they stay
-not sensitive (see [Limits](#limits-v1)).
+not personal (see [Limits](#limits-v1)).
+
+Health data is recognized by names such as `diagnosis`, `medication`, `lab_result`, `rx_number` or
+`cpt_code`. Names that mean health data only in some tables depend on what is around them:
+
+- `condition`, `procedure`, `result` and names built on them (`test_result`, `result_value`) are to review
+  when the table name (`patient_visits`, `clinic_events`), another column or the rest of the name mentions
+  health (evidence: `Column name "result" next to other health data`). In any other table they stay not
+  sensitive.
+- Another column mentions health when it holds health data or names a patient (`diagnosis`, `drug_name`,
+  `patient_id`). Flags and amounts (`prescription_required`, `drug_cost`), benefits, places and jobs
+  (`dental_plan`, `pharmacy`, `doctor`) and `mrn`, which is also a customs reference, do not count.
+- A word in front that names another subject decides first: `payment_result`, `item_condition` and
+  `stored_procedure` stay not personal next to health data too.
+- `dosage` and `vaccine` are to review next to health data and in a table of people. `cpt` and `ndc` are
+  masked next to health data only.
+- `procedure_code`, and a text column named just `treatment`, `therapy`, `drug` or `rx`, are to review in
+  any table. Next to health data `procedure_code`, `drug` and `rx` are masked, and in a table of people
+  `treatment`, `therapy`, `drug` and `rx` are.
 
 **Computed fields.** Virtual fields, and fields with a SELECT `db_function`, inherit the strictest
 masking of the masked or to-review columns their expression reads (evidence: `Built from: first_name,
@@ -341,8 +374,8 @@ like filters on those columns.
 
 When the expression is later removed or changed, the field stays masked, because automatic rescans
 never remove masking. Its evidence then reads `Was built from: ssn` above `An earlier scan classified
-this as National ID (masked); automatic rescans never remove masking (mark it not sensitive to clear
-it)`. Mark it **Not sensitive** to clear it.
+this as National ID (masked); automatic rescans never remove masking (mark it not personal to clear
+it)`. Mark it **Not personal** to clear it.
 
 ### Classes and formats
 
@@ -365,9 +398,26 @@ Each class has a default format and a set of allowed formats:
 | `year` | `1984-••-••` |
 | `token` | `EMAIL_7f3a9c21`: an HMAC that is stable per instance, so you can join on it |
 | `null` | `null` |
+| `year_month` | `2024-03`: the year and month as ISO 8601 writes them; dates only, chosen per column |
+| `year_iso` | `2024`: the year as ISO 8601 writes it; dates only, chosen per column |
+| `number` | `-1730442196`: whole-number keys only, see below |
 | `span` | free text only: replaces the emails, phone numbers, card numbers and IDs it detects |
 
-Numbers and booleans come back as `null` under every format except `token`. Restricted classes never use
+**Format of one column.** `PATCH data_masking/column` with `format` sets it for a column, `format: null` goes
+back to the class. Dates of any class can show `year`, `year_month` or `year_iso`. The last two
+are for programs that read dates: `2024-03` comes in place of the date, always with two digits for the month. Sent back in an update it leaves
+the stored date as it is; a date with a day is stored. In a filter it finds no records, since no date is equal to a month. `formats` of a column lists its choices
+with an example, the kind of value a program gets (`json_type`) and that value as it stands in the JSON (`json`), `dates` the other dates of its table and `linked` the keys to decide about together: linked by
+a foreign key, or with the same key name. `linked: true` in the request decides those along with it.
+
+**Numeric keys.** A masked column with whole numbers that the database declares as a key, or whose name ends
+in `_id` or `Id` (not `national_id`, `tax_id` and the like, which name a person and no record), has the format `number` unless its class uses `token` or `null`. Declared keys are known from
+the next scan on. The number is made with the token key, and only that key leads back to the stored value.
+Types too small for it (`tinyint`, `mediumint`, decimals below 19 digits), zero and negative values give `null`.
+A stand-in for an unsigned column is negative too: a client that reads such a column as an unsigned type needs
+a signed one, or the column another format.
+
+Other numbers and booleans come back as `null` under every format except `token`. Restricted classes never use
 `token`, because hashing a list of likely values could reverse it. The token key is generated on first use and
 stored encrypted with your `APP_KEY`. You can also set `DF_MASKING_TOKEN_KEY` (base64 of 32 bytes).
 
@@ -412,6 +462,26 @@ numbers"), which the admin app shows instead of the regex.
   clears or weakens a column, never changes a column an admin decided, and deleting it leaves the
   columns it masked masked.
 
+- `member_number`, `subscriber_id`, `policy_number` and `beneficiary_number`, dates of service
+  (`service_date`, `dos`), `denial_code`, `denial_reason` and `remark_code`, and free text (`notes`,
+  `comment`, `remarks`) are to review next to health data only.
+- A table also counts as health data when at least three of its columns are those of a medical claim
+  (denial, date of service, member, provider, NPI, place of service).
+- **Key columns** (primary and foreign keys, integer and UUID ids): the values are not looked at, the
+  name is. A key whose name says it identifies a person (`ssn`, or `member_id`, `subscriber_id`,
+  `policy_id` and `beneficiary_id` next to health data) is to review. Ordinary keys (`id`, `order_id`,
+  `patient_id`) stay not personal, and say that they were not checked.
+- **Checked or not.** A column in which nothing was found has `checked: false` when the scan could not
+  look at its values, with `unchecked_reason`: `key_column`, `no_values` (an empty column, or names only)
+  or `few_values` (fewer than 5). `checked` is about the scan, also when an admin has decided.
+
+- **Why.** Each column that is masked or to review has `why: {code, text, by}`, one reason in a few words, such
+  as "looks like a date of service". `by` says what it comes from: `name`, `values`, `both`, `rule` or `person`.
+- **Single tables.** `POST data_masking/scan` with `{"service": "claims", "tables": ["visits"]}` looks at up to 50 tables at
+  once and answers with their columns in `resource`. A table a scan has seen is left as it is unless it has a new
+  column. `complete: false` means that a table was left for lack of time (`left`: send it again) or could not be read
+  (`failed`). This is no scan of the database: the mode, the defaults and the scan history stay as they are.
+
 ### Modes
 
 | Mode | Behavior |
@@ -429,6 +499,11 @@ numbers"), which the admin app shows instead of the regex.
   always allowed. `php artisan df:masking mode ...` always works.
 - **The first scan** that finds columns switches the mode to Preview only when nobody has chosen a
   mode yet. An Off chosen before the first scan (CLI or API) stays Off.
+- <a id="new-instances"></a>**An instance that nothing calls yet** (no keys, people with a role, agents, MCP servers,
+  script services, event scripts or scheduled tasks of its own) goes to On instead: keys made from then on, and AI signed in as an
+  admin, get masked values; admins keep real ones. Every other instance keeps what its callers get.
+  `defaults: {ask, new_keys, agent_as_admin, suggested}` is there to ask once whether both should be masked; it
+  is answered by changing one of them or by `PATCH data_masking/callers` `{defaults_answered: true}`.
 - **If the settings table cannot be read**, Data Masking keeps the last mode it read, or On when it
   knows none. An instance without the `dm_*` tables keeps the defaults (Off).
 - **A request Data Masking cannot check** (for example because a `dm_*` table cannot be read) is
@@ -442,9 +517,105 @@ numbers"), which the admin app shows instead of the regex.
 | Caller | Access |
 |---|---|
 | Admins | Masked by default. Real-value access is `none`, `selected` (per admin, for 1h, 8h, 24h, 7d or until turned off) or `all`. To see what an app gets, call the API with that app's API key. |
-| Roles | Can be given real values for all classes, or for all classes except restricted ones. |
+| Roles | Can be given real values for all classes, or for all classes except restricted ones. Or they can be masked in every mode (see below). |
 | AI and MCP sessions | Always masked by default. The alternative is "same as admins". When the mode is On, AI sessions are blocked from database services that masking cannot cover. They can read but never change masking or baseline settings. A request that carries `X-DreamFactory-Trace-Id` counts as an AI session (see [Headers](#headers)). |
-| The super admin | The df-compliance root admin. Without df-compliance, or when no root admin is designated, every full system admin is the super admin. Only the super admin can loosen: give or extend grants, widen admin access, set AI to "same as admins", enable or widen a role, or lower the mode from On. Any admin can always tighten. Marking a column not sensitive and switching a class to a less strict allowed format need a full system admin, not the super admin. |
+| The super admin | The df-compliance root admin. Without df-compliance, or when no root admin is designated, every full system admin is the super admin. Only the super admin can loosen: give or extend grants, widen admin access, set AI to "same as admins", enable or widen a role, or lower the mode from On. Any admin can always tighten. Marking a column not personal and switching a class to a less strict allowed format need a full system admin, not the super admin. |
+
+**Masked in every mode.** With `enforce: true` on a role (`PATCH data_masking/access`), its callers are
+masked in Off and Preview exactly as in On: records, related records, filters, sorting, models, scripts and
+agents that call with the role, and the headers. Preview writes no "would mask" row for them, and other
+callers are not affected. In mode On it changes nothing.
+
+- It needs a finished scan (409 before). Any admin can set it; ending it needs the super admin.
+- A role has real values or is masked in every mode, not both. A change that would leave both answers 400
+  and says what to send. One request can swap them: `{role_id, enabled: false, enforce: true}`.
+- System admins have no role, so it does not apply to them, also when they send the key of such a role.
+- Database and script services with `cache_enabled` keep one answer per kind of caller: a masked caller's
+  GET has the extra parameter `dm_view`, which the scripts of the service see among the request
+  parameters.
+- When no role uses it, calls in mode Off make no extra database query.
+
+**By caller.** `GET data_masking/callers` lists everybody who reads data with what they get. A change is stored
+in the settings above: masking a key masks its role in every mode, and `also_changed` of the answer names the
+others who share the role. Beside the roles there are two settings of their own: admins masked in every
+mode, and AI signed in as an admin masked in every mode. The AI sessions of a role can be masked alone. An
+AI session never gets more than the role or admin behind it. Any admin can mask; real values need the super
+admin. When admins get real values by grant, `people_real` names them; `values` is `real` once every admin has one.
+Real values for a key do not extend to AI sessions its role gets later, those are given their own.
+
+**Single columns.** A caller can get some columns otherwise than in general: `columns: [{service, table, column,
+values}]` of a change, with `values` `masked`, `real`, or `null` for "as in general again". They count in every mode.
+
+- It is set for the role, so callers with the same role get the same; `also_changed` names them with the
+  columns. AI sessions of the role get a masked column masked too, and a real one only when they are named or
+  had it before the change. A column masked for administrators is masked for those with a grant too.
+- A personal column that is added later comes masked for a role whose other personal columns are all covered, in every
+  table it can read, from the first call on. The entry in `exceptions` has `via: "others_covered"`, and so has the
+  activity as `origin`. Taking it back gives the column as stored to this role, and no scan covers it again. With one
+  personal column as stored, a new one comes as stored too; one that still waits for a decision does not count. Columns known before the update stay as they are.
+  `later` in the `data` of `system/rule_draft/check` says beforehand, for each role, how such a column would come (`gets`:
+  `covered` or `real`) and names a column that comes as stored already (`like`).
+- What a caller gets anyway is not stored. When the caller as a whole changes, the columns that differ
+  from it stay.
+- `column: {service, table, column, values}` beside or instead of `changes` is one column for everybody who can read
+  it. With `new_keys: true` it is for keys made later and for scripts as well; without, they get what `new_keys` says.
+- `new_keys_columns: [{service, table, column, values}]` is only for keys made later and for scripts. Everybody there
+  is keeps what they get. A new key with a role other callers have gets what they get, as always.
+- Keys linked by a foreign key or the same name come alike in the tables the caller can read. `links: masked` (the
+  default) masks all of them by the same stand-in number, also one that is not personal for others;
+  `links: real` gives all of them real; `links: keep` leaves them. A key that is masked only for its link has
+  `for_link: true`, and ends with it.
+- A column that is not personal cannot be masked for one caller otherwise: say what it is first.
+- A column nobody has decided about can be held for a role or for new keys: `values: "held"`. Text comes as `***`, a
+  key as a stand-in number, everything else empty. Once it has a kind it is masked; once somebody says that it is not
+  personal, the hold ends.
+- `format` beside `values: "masked"` is another of the `formats` of the column for this caller only, for example
+  `year_month`.
+- `who` (`role:14`, `role:14:ai`) names a role in place of `kind` and `id`, also one that nobody calls with yet.
+- Results of procedures are matched by the name of the column, as strictly as in any table.
+- Callers without such columns cost no extra query.
+
+**Who decides.** `PUT system/data_decision/decider` names people from `system/contact` who decide about the data of an API,
+with or without an account. `POST system/data_decision/question` asks one of them by a link what a role gets; the page of the
+link needs no sign-in and shows made-up examples only. An answer that gives the same or less than now acts at once, one that
+gives more waits for `POST system/data_decision/question/{id}/apply`. No answer by its day changes nothing.
+`php artisan masking:decisions`, every five minutes by the scheduler, sends reminders when e-mail is set up.
+`GET system/data_sheet` shows for every role and table what comes real, covered or held, and why.
+
+**What a change does to your programs.** `POST data_masking/rehearsal` takes a planned change and stores nothing: `callers` (the body of
+`PATCH callers`), `columns` (`[{service, table, column, class, format}]`), `stop` (ids of keys), `limit` (as `system/limit` takes it) and `role`
+(`{id, access}`, all its rows as they would be), alone or together. For each caller it concerns it goes through the kinds of calls of the last
+30 days in the request log: `kinds` says how many are answered as before (`same`), how many change (`changes`) and for how many the log does not
+tell (`not_known`, with the reasons). `columns` has the kind of value before and after, and the look-ups, filters, sortings and groupings that
+stop; `join` there means that related records found by the column stay out. A call that finds no record before and after counts as `same`.
+`writes` has the tables whose masked values it may send back; `by_id` is false where a record can no longer be changed by its id. `unchanged` names the callers with the same role, or who read the same columns, that go on as today. A limit is run over the recorded calls: how many
+would have been above it, and the busiest period; `limit.calls` also counts calls that ended in an error, as the limit does. It reads the settings and the request log, never one of your databases.
+`can_read` says who may read each column that changes, from the roles and the settings alone, so it is there without a request log:
+`columns` with `callers` (`now` and `then`: `real`, `masked`, or `refused` where the caller cannot read the table), `by_kind` with the
+numbers of each kind of caller, and `scripts` that name the table. `scripts_not_told` lists scripts of which it cannot be told what they
+read.
+
+`GET data_masking/rehearsal?since=<time>&callers=key|4` says afterwards how the calls ended.
+
+`POST data_masking/callers/preview` takes the same body and stores nothing. For every caller named it lists the
+columns that change, or are named, strictest kinds first: `now`, `then`, `format`, `example`, `masked_as` (in words),
+`calls` (what the caller did with the column in 30 days by the request log of df-agents, without tests: `read`,
+`filtered`, `sorted`, `by_id`, ...; null where the log does not tell callers apart) and `stops`, what no longer
+works as before (`filter`, `filter_loosely`, `by_id`, `sort`, `group`), in words. `links` has the linked keys, with
+`ask: true` when they change only for the link. `needs_super_admin` and `allowed` say whether you may do it.
+
+`POST security_baseline/{id}/readers` with `{control, change}`, where `change` is a body of `PATCH data_masking/callers`,
+answers the same list with what exactly that change would leave open. Nothing is stored.
+
+`GET security_baseline/{id}/readers?control=masking.mode` lists everybody a check about real values speaks of
+(`masking.mode`, `access.ai`, `access.roles_restricted`, `access.admins_all`, `access.grant_expiry`): `kind` and `id` as `PATCH
+callers` takes them, the columns each gets real, and `reads` of the last 30 days (null where the log does not
+tell). `still_open` is what the check says once all of them and new keys are masked.
+
+**Access given while turning masking on.** Send `set_by_turn_on: true` with the role to mark it. Going back
+with `PATCH data_masking` `{mode: "off", remove_exceptions: true}` removes the marked access and keeps the
+rest. A role that had access except to restricted classes, and got all while turning on, has what it had
+before. Changing the access later makes it an ordinary one.
 
 Only full system admins can use `system/data_masking` and `system/security_baseline`, for reads and
 writes. A role or API key that was granted the system service gets 403 `Only a system administrator
@@ -508,6 +679,17 @@ the database has `ALLOW_SNAPSHOT_ISOLATION ON` (no shared locks on your rows), o
 isolation. Other drivers read in autocommit within a per-table time budget. On Informix only plain
 identifier names can be sampled.
 
+### Request attribute for logs
+
+For an answered call to a covered database, the request has the attribute `dm.fields` when the application
+terminates: `{masked: [...], real: [...]}`, the names of the sensitive fields in the answer, at most 20
+each, never values. It is not set when this is not known, for example for a table no scan has read.
+
+`dm.no_rows` is set when a call found nothing and covered columns may be the reason, names only:
+`{filter: [...], compared: [...], link: [{related, column}]}`. `filter`: conditions on these columns were not
+worked out. `compared`: these were compared with the stored value, which is not what the caller sees. `link`:
+related records that did not come because the column that links the tables is covered.
+
 ### Performance
 
 Measured for this release on a development stack (DreamFactory 7.7.1, MySQL 5.7 system database,
@@ -544,6 +726,17 @@ found columns. Apply on an instance where no scan has found columns yet starts a
 
 Checks worth knowing:
 
+- Checks about what callers get to see pass only with masking On: "AI and MCP sessions get masked
+  values", "Admins need a grant to see real values", "Admin grants expire within N hours", "Roles
+  never see ...", the format checks and "A super admin approves real-value access". In Off and Preview
+  they fail with what is prepared (`Masking for admins is prepared, but new keys get real values: nothing
+  is masked yet.`) and link to the masking mode. A setting that is wrong is named first, in every
+  mode. The other checks do not depend on the mode.
+- A database without tables is nothing to scan: a SQLite service whose file does not exist yet or is
+  empty, such as the Local SQL Database of a new installation. It is not counted as unscanned, and when
+  there is no other database the scan, review and "marked not personal" checks are n/a. This is read
+  from the service configuration and the file, without connecting; the first table makes it a database
+  to scan.
 - Masking checks never pass before the first scan, and a database the last scan could not read counts
   as not scanned. "All databases scanned in the last 30 days" becomes a manual check when there are
   database services Data Masking cannot scan (MongoDB, DynamoDB, Cassandra...).
@@ -551,20 +744,34 @@ Checks worth knowing:
   Masking does: `The last scan couldn't read Warehouse.`
 - If the scan history cannot be read (a system database error), the masking checks say `Could not be
   checked: see the DreamFactory log.` with a link to Data Masking, never "never scanned". The review
-  and "marked not sensitive" checks keep their counts when the column table shows a problem. The JSON
+  and "marked not personal" checks keep their counts when the column table shows a problem. The JSON
   report then has `masking.inventory.scan_history_error`.
-- "No ... marked not sensitive" counts only columns detected with a score of 70 or more: rejecting a
+- "No ... marked not personal" counts only columns detected with a score of 70 or more: rejecting a
   to-review suggestion does not fail it. HIPAA also protects age, tax IDs, free text and usernames;
   GDPR also protects direct identifiers (email, phone, name, address, date of birth, IP, username).
 - "Roles never see restricted real values" (PCI DSS: "Roles never see full card data") fails when a
   role has real-value access that includes restricted classes.
 - "A super admin approves real-value access" passes when a df-compliance root admin is designated
-  (`A super admin is designated: only they can give access to real values or lower the masking mode.`).
+  (`A super admin is designated: only they can give access to real values or lower the masking mode.`)
+  and masking is On.
   It fails when none is designated (fix: `php artisan df:root_admin --admin_id=<id>`) and without
   df-compliance.
 - "Reads from every SQL database are logged" passes when the MongoDB request log is on, or when an
   active Logstash service gets `<svc>._table.{table_name}.get` and `<svc>._table.{table_name}.{id}.get`
-  (or `<svc>.*`) for every covered SQL service.
+  (or `<svc>.*`) for every covered SQL service. Without either, DreamFactory's request log (df-agents)
+  passes it when it has calls and goes on getting them, keeps them as long as the framework asks
+  (`DF_AGENTS_LEDGER_RETENTION_DAYS` of 365 or more, or 0, for PCI DSS and CJIS), and no active script,
+  scheduled task or built API reads databases inside the server. The check says since when the log has
+  calls and what it leaves out: the values callers searched for and the rows they got.
+- "Every column is recognized or decided" also fails, with the code `no_reason`, while a column is marked
+  not personal without a reason although the scan found something in it or its table holds health data.
+  Such columns have `reason_needed: true`; the decision itself is accepted without a reason. The check
+  also says how many of the undecided columns were not checked (`key_column`, `no_values`, `few_values`).
+- **The chosen baseline** is one setting for all admins: the one this instance works towards. Choosing
+  changes nothing else. Until somebody chooses, it is the baseline applied last.
+- Every check has a `code` that stays the same when its sentence changes (`ok`, `nothing_to_check`,
+  `unknown`, `waits_for_masking`, or what is open, such as `too_long`) and, where the sentence has
+  numbers, `params`. Codes are unique within a check; manual items have none.
 - "Idle sessions require signing in again after N minutes" also needs `DF_JWT_REFRESH_TTL` at or below
   N (15 for PCI DSS, 30 for CJIS, 60 for HIPAA, GLBA and ISO 27001), because DreamFactory renews an
   expired token without credentials until `refresh_ttl` after sign-in (default 14 days). The
@@ -578,7 +785,22 @@ Checks worth knowing:
 `text/csv; charset=utf-8` as an attachment named `dreamfactory-<id>-baseline-YYYY-MM-DD.csv`, whatever
 the `Accept` header or DreamFactory's `accept=` parameter says. `format=json` is a normal DreamFactory
 response (`download=true` adds an attachment header). Every CSV row carries `frameworks` and
-`disclaimer` columns, and the JSON report carries both fields.
+`disclaimer` columns, and the JSON report carries both fields. A check has the same status and detail
+in the list, the detail and both exports. In the JSON report, `masking.in_force` and `access.in_force`
+say whether the listed settings have an effect (masking On) or are only prepared, and
+`masking.inventory.services[].empty` marks a database without tables. `masking.marked_not_sensitive`
+lists the columns a person marked not personal, with who, when and why (`reason_needed` where a reason is
+asked for). `reads` counts the calls of the last 30 days from DreamFactory's request log (df-agents), as its
+own filter does: `real` (answers with real sensitive values), `masked`, `by_admins` (real ones by
+administrators, included in `real`) and `not_known` (reads of records without such a note) with
+`not_known_reason` (`no_log`, `before_recording`, `not_scanned`, `not_covered`, `other`, `unreadable`) and
+`since`, from when on the log notes it. A call that got both counts in `real` and in `masked`. Numbers are
+null when they cannot be known. `tests` says how many of `real` and `masked` were test calls from the admin
+app. An open check has `open_title`, what is open. `access.readers` lists the keys,
+agents, signed-in users and admins that can read a covered database, each with `values` (`masked`, `real`
+or `partly`), `people` (users the key is assigned to, or who sign in), `created_by` (who made the key) and `classes` (what it reaches, national ids first) and `changes`
+(the tables among them where it can add or change rows, `write`, and delete them, `delete`; for an agent of an MCP server only when that has tools that write); `access.keys` counts the keys that get masked values, and `access.users_without_role` names
+active users without a role (up to 5000; `users_without_role_total` counts all).
 
 ---
 
@@ -614,29 +836,37 @@ DreamFactory's standard error envelope.
 
 | Method and path | Purpose |
 |---|---|
-| `GET /data_masking` | Overview: `mode`, `scan` (`status` `idle` or `running`, `progress`, `finished_at`, `columns`, `last_status`, `failed`, `unknown`: true when the scan history could not be read), `counts` (`masked`, `review`, `clear`), `you`, `coverage` |
-| `PATCH /data_masking` | Set the mode: `{mode: off\|preview\|on}` (409 until a scan has found columns; lowering from On needs the super admin) |
+| `GET /data_masking` | Overview: `mode`, `features` (what this version can do: `undecide`, `reason`, `check_codes`, `decide_many`, `rule_preview`, `role_enforce`, `exception_origin`, `checked`, `rule_why`, `baseline_chosen`, `report_reads`, `reason_needed`, `callers`, `column_formats`, `stand_in_numbers`, `mcp_masked_fields`, `report_people`, `caller_columns`, `callers_preview`, `defaults_question`, `columns_by_caller`, `report_service`, `report_not_known`, `preview_scripts`, `preview_also`, `activity_undo`, `suggestions`, `scan_tables`, `column_why`, `report_incomplete`, `finding_readers`, `rehearsal`, `column_json`, `activity_actions`, `column_alike`, `class_groups`, `rehearsal_can_read`, `column_groups`, `column_matches`, `reader_changes`, `callers_waiting`, `callers_to_check`, `callers_tests`, `readers_change`, `column_new_keys`, `format_chosen`), `defaults`, `scan` (`status` `idle` or `running`, `progress`, `finished_at`, `columns`, `last_status`, `failed`, `unknown`: true when the scan history could not be read), `counts` (`masked`, `review`, `clear`), `groups` and `groups_by_service` (the columns counted by `stands`), `you`, `coverage` |
+| `PATCH /data_masking` | Set the mode: `{mode: off\|preview\|on}` (409 until a scan has found columns; lowering from On needs the super admin). With `off` or `preview`, `remove_exceptions: true` also removes the real-value access marked `set_by_turn_on`. |
 | `GET /data_masking/table` | Classified tables per covered service, with a per-column strip, `scanned_at` (null = never scanned), `scan_error` and `scan_unknown` (true when the scan history could not be read) |
-| `GET /data_masking/column?service=&table=` | Columns with verdict, class, confidence, evidence and a masked example |
-| `PATCH /data_masking/column` | Decide a column: `{id: "service.table.column", class: <id>\|null}` (null = not sensitive). Works for any column name. The path form `PATCH /data_masking/column/{id}` still works. |
+| `GET /data_masking/column?service=&table=` | Columns with verdict, class, confidence, evidence, a masked example, and `gets` (`{real, total, new_keys}`: how many callers who can read it get real values now, and what new keys and scripts get). `stands` is the group it is in: `personal`, `decide`, `not_personal` (a person said so) or `nothing_found`. `matches` names, for a key linked to others, those that come as the same stand-in (`with`) and those that do not (`apart`) |
+| `PATCH /data_masking/column` | Decide a column: `{id: "service.table.column", class: <id>\|null}` (null = not personal), with an optional `reason` (up to 200 characters) when it is null. `{id, undecided: true}` takes a decision back: the column has the scan's verdict again, and name rules added since apply. Both answer the column. Works for any column name. The path form `PATCH /data_masking/column/{id}` still works. `{ids: [...], class, reason?}` decides up to 500 columns at once, all or none, and answers `{resource: [...]}`. `format` and `linked` work with one id and with many (see [Classes and formats](#classes-and-formats)). |
+| `GET /data_masking/callers[?service=&table=]` | `new_keys`, `callers` (`kind`, `id`, `name`, `values`, `people`, `created_by`, `reads`, `exceptions`, `waiting`, `to_check`, `last_read_at`, `last_test_at`, `shared_with`), `new_keys_columns`, `defaults` and `version`. `waiting` has the columns nobody decided about that are probably personal and that the caller gets as they are stored (`why`: `scan`, or what stands beside the column); `to_check` counts all columns of the group `decide` that it gets as they are stored. A column in `reads` has `gets` and `exception`. `last_read_at` covers 30 days and is null when it is not known; tests of the admin interface are in `last_test_at` instead. |
+| `PATCH /data_masking/callers` | `{changes: [{kind, id, values?, columns?, links?}], column?, links?, new_keys?, new_keys_columns?, defaults_answered?, version?}`, all or none. Answers the new state, `also_changed` and `previous`; `{previous: ...}` takes the change back. |
+| `POST /data_masking/rehearsal` | What a planned change does to the programs that call the API, from the settings and the request log. Nothing is stored |
+| `GET /data_masking/rehearsal?since=&callers=` | How the calls of these callers ended since then |
+| `POST /data_masking/callers/preview` | What the same body would change with PATCH. Nothing is stored. `also_changed` has the columns and calls of the other callers it changes (`detail`), and with `new_keys` `scripts` names scripts and scheduled tasks that read personal columns; `known: false` when that cannot be told. |
 | `POST /data_masking/scan` | Start a background scan: `{service?, sample?}`. Idempotent while a scan runs. |
-| `GET` and `PATCH /data_masking/access` | Admins (mode, grants), AI, roles, and `version`. Send `version` back with PATCH: if access changed since, the answer is 409 `Access settings changed since you loaded them. Reload and try again.` (the admin app shows `Access settings changed elsewhere. Showing the latest.` and re-reads). New grants need a duration; a grant sent without one must still be live (409 otherwise). `roles` may list only the roles you change. |
+| `GET` and `PATCH /data_masking/access` | Admins (mode, grants), AI, roles, and `version`. Send `version` back with PATCH: if access changed since, the answer is 409 `Access settings changed since you loaded them. Reload and try again.` (the admin app shows `Access settings changed elsewhere. Showing the latest.` and re-reads). New grants need a duration; a grant sent without one must still be live (409 otherwise). `roles` may list only the roles you change; each has `enabled`, `scope`, `enforce` and `set_by_turn_on`. |
 | `GET` and `PATCH /data_masking/mask` | Format per class: `{resource:[{class, format}]}` |
 | `GET` and `POST /data_masking/rule` | Custom rules: `{match: name\|value, pattern, class}`. PCRE, case-insensitive, up to 500 characters (see [Custom rules](#custom-rules)). Each rule has `matches`: how many scanned columns it matched. Rules a baseline added also have `title`. POST also answers `scan_started`: true when adding a value rule started a scan, or one starts when the running scan ends. |
 | `DELETE /data_masking/rule/{id}` | Delete a rule. Columns it masked stay masked. |
 | `POST /data_masking/rule/test` | Preview a rule's matches: `{match, pattern}` returns `{matches:[{id}], partial}` |
 | `GET /data_masking/rule/builtin` | The built-in detectors per class |
-| `GET /data_masking/activity?kind=&limit=&before=` | Activity, newest first. `kind` is one kind or a comma list (`mode`, `decision`, `access`, `scan`, `blocked`, `rule`, `baseline`, `preview`); `limit` defaults to 200 (max 1000); `before=<activity id>` pages back. Returns `has_more`. Rule rows also carry `match` (`name` or `value`), so their `target`, the pattern, reads back as the rule. Filters on masked columns appear under `blocked` as `Conditions on a masked column matched no rows` (or `A filter Data Masking could not check matched no rows`). |
+| `GET /data_masking/activity?kind=&limit=&before=` | Activity, newest first. `kind` is one kind or a comma list (`mode`, `decision`, `access`, `scan`, `blocked`, `rule`, `baseline`, `preview`); `limit` defaults to 200 (max 1000); `before=<activity id>` pages back. Returns `has_more`. Rule rows also carry `match` (`name` or `value`), so their `target`, the pattern, reads back as the rule. Filters on masked columns appear under `blocked` as `Conditions on a masked column matched no rows` (or `A filter Data Masking could not check matched no rows`). With `grouped=true` one row per action: all that one request, or all requests with the same `change_id`, wrote (`entries`, `count`), with `undone` (`at`, `actor`) once it was taken back. Its `text` is about all of them (`says_all`): it names every caller, or of more than three the first two and how many more; `target` is null when they have different ones |
+| `POST /data_masking/activity/{id}/undo` | Takes back what an entry tells of: who gets masked values, or a decision about columns or their format. Works while nothing it set was changed since, by the same right as the change; otherwise 409 with `context.reason` (`not_kept`, `changed_since`, `gone`, `taken_back`). A later change of the same settings comes first, also when it ended alike. `GET /data_masking/activity?undo=true` says it per entry (`undo`), with the entries (`with`) and the number of column decisions (`columns`) that go back together. With `whole=true` everything the same action changed, all or nothing |
 
 ### `security_baseline`
 
 | Method and path | Purpose |
 |---|---|
 | `GET /security_baseline` | All baselines, with live scores |
-| `GET /security_baseline/{id}[?mode=on]` | Controls with pass, fail, manual or n/a status, framework references, and the exact `changes` Apply would make (with `mode=on`: Apply with masking On) |
+| `GET /security_baseline/{id}[?mode=on]` | Controls with pass, fail, manual or n/a status, framework references, and the exact `changes` Apply would make (with `mode=on`: Apply with masking On). A pending detection rule has `matches` and `new`. `services` lists the databases with the kinds of data the baseline protects, `suggested_service` is the one with the most. |
+| `PATCH /security_baseline/{id}` | `{chosen: true\|false}`: the baseline this instance works towards, for all admins. The list has `chosen`, the detail also `chosen_by` and `chosen_at`. |
 | `POST /security_baseline/{id}/apply` | Adopt the baseline: `{mode?: 'on'}`. Returns `scan_started`. 409 for `mode: 'on'` until a scan has found columns. |
+| `GET /security_baseline/{id}/rules` | What the baseline's rules would match, before applying it: `{rules: [{match, pattern, class, exists, matches, new, columns}]}` with up to 200 columns per rule. `new` counts the columns that would become masked. A name rule without a match has `why`: `{code, columns, databases}` with the code `key_column` (`columns` are keys that may hold it), `not_scanned` (`databases` were never scanned) or `no_such_name`. |
 | `DELETE /security_baseline/{id}` | Stop tracking. Settings stay. |
-| `GET /security_baseline/{id}/report?format=json\|csv[&download=true]` | Evidence export. CSV (always `text/csv`, as an attachment) columns: `baseline_id, baseline, control_id, title, status, detail, references, generated_at, frameworks, disclaimer`. |
+| `GET /security_baseline/{id}/report?format=json\|csv[&download=true][&service=]` | Evidence export. `service` limits inventory, decisions, readers, reads and activity to one database; controls and settings are those of the instance. CSV (always `text/csv`, as an attachment) columns: `baseline_id, baseline, control_id, title, status, detail, references, generated_at, frameworks, disclaimer`. |
 
 AI and MCP sessions get a 403 on every write. Every write is recorded in the activity log.
 
@@ -677,7 +907,7 @@ this file, and the cache must be shared between nodes (see [Several DreamFactory
   national IDs, IBANs, IP addresses and credentials.
 - **Lists of IP addresses** (`203.0.113.7, 198.51.100.4`, typical of `x_forwarded_for`) are detected
   as IP address only in columns whose name suggests IP addresses (`x_forwarded_for`, `client_ip`, ...).
-  The same lists under other names (`hops`) stay not sensitive, to keep false positives down: add a
+  The same lists under other names (`hops`) stay not personal, to keep false positives down: add a
   name rule (for example `{match: "name", pattern: "^hops$", class: "ip_address"}`) or decide the
   column as IP address.
 - **New tables and columns** are classified from their names until their scan finishes (seconds, or
@@ -689,9 +919,11 @@ this file, and the cache must be shared between nodes (see [Several DreamFactory
   callers: reads answer 404 and writes 400 (see [lookups by id](#what-changes-for-apps-in-mode-on)).
   Data Explorer edits of such rows show the write message.
 - **Relationships keyed on a masked column** (for example on email) can return empty related records
-  for masked callers. Fails closed.
+  for masked callers. Fails closed. The same goes for a link that is masked in the record and not in the
+  related table: the related record is null, or the list is empty, and `X-DreamFactory-Masked-Fields` has the
+  name of the relation. Masked on both ends, related records come as usual.
 - **Computed fields stay masked** after their expression is removed or changed, until an admin marks
-  them not sensitive (evidence `Was built from: ...`).
+  them not personal (evidence `Was built from: ...`).
 - **Upserts.** On services with `allow_upsert`, a PUT or PATCH that ends up inserting a row stores
   NULL for masked fields that were stripped as unchanged.
 - **Stored procedures and functions** (`_proc`, `_func`) are masked on a best-effort basis: result

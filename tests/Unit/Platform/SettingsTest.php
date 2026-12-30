@@ -4,6 +4,8 @@ namespace DreamFactory\Core\Masking\Tests\Unit\Platform;
 
 use DreamFactory\Core\Masking\Support\Activity;
 use DreamFactory\Core\Masking\Support\PolicyVersion;
+use DreamFactory\Core\Masking\Callers\FirstDefaults;
+use DreamFactory\Core\Masking\Support\AccessRules;
 use DreamFactory\Core\Masking\Support\Settings;
 use DreamFactory\Core\Masking\Support\Tables;
 use DreamFactory\Core\Masking\Tests\TestCase;
@@ -135,8 +137,33 @@ final class SettingsTest extends TestCase
         $this->assertSame(1, $this->db()->table(Tables::SETTING)->where('name', Settings::TOKEN_KEY)->count());
     }
 
-    public function testFirstScanSwitchesToPreviewOnce(): void
+    public function testTheFirstScanOfANewInstanceMasksNewKeysAndAiSignedInAsAnAdministrator(): void
     {
+        $this->assertTrue(Settings::afterScanCompleted());
+        $rules = AccessRules::stored();
+        $this->assertSame(['on', 'all', false, true], [$rules->mode, $rules->adminsMode, $rules->adminsMasked, $rules->aiAdminsMasked], 'administrators keep real values');
+        $this->assertSame(
+            ['ask' => false, 'new_keys' => 'masked', 'agent_as_admin' => 'masked', 'suggested' => ['new_keys' => 'masked', 'agent_as_admin' => 'masked']],
+            FirstDefaults::question()
+        );
+        $rows = $this->db()->table(Tables::ACTIVITY)->get();
+        $this->assertSame(['New keys and AI signed in as an administrator get masked values after the first scan'], $rows->pluck('text')->all());
+        $this->assertFalse(Settings::afterScanCompleted());
+    }
+
+    public function testScheduledTasksCallTheApiAlready(): void
+    {
+        Schema::create('scheduler_tasks', static function ($t): void {
+            $t->increments('id');
+        });
+        $this->db()->table('scheduler_tasks')->insert(['id' => 1]);
+        $this->assertTrue(Settings::afterScanCompleted());
+        $this->assertSame('preview', Settings::mode());
+    }
+
+    public function testFirstScanSwitchesToPreviewOnceWhereSomethingCallsTheApiAlready(): void
+    {
+        $this->db()->table('app')->insert(['id' => 9, 'name' => 'Dashboard', 'role_id' => 1, 'is_active' => true]);
         $this->assertTrue(Settings::afterScanCompleted());
         $this->assertSame('preview', Settings::mode());
         $this->assertNotNull(Settings::get(Settings::FIRST_SCAN_AT));
@@ -144,7 +171,11 @@ final class SettingsTest extends TestCase
         $this->assertCount(1, $rows);
         $this->assertSame('System', $rows[0]->actor);
         $this->assertSame('mode', $rows[0]->kind);
-        $this->assertSame('Masking set to Preview after the first scan', $rows[0]->text);
+        $this->assertSame('New keys get real values after the first scan', $rows[0]->text);
+
+        $this->assertTrue(FirstDefaults::question()['ask'], 'asked once');
+        FirstDefaults::answered();
+        $this->assertFalse(FirstDefaults::question()['ask']);
 
         Settings::set(Settings::MODE, 'off');
         $this->assertFalse(Settings::afterScanCompleted(), 'only the first scan ever');
@@ -184,7 +215,7 @@ final class SettingsTest extends TestCase
         $this->assertSame(500, mb_strlen($row->text));
         $this->assertStringEndsWith('…', $row->text);
         $this->assertSame(255, mb_strlen($row->target));
-        $this->assertSame('{"n":1}', $row->meta);
+        $this->assertSame(['n' => 1, 'origin' => 'api'], array_diff_key(json_decode($row->meta, true), ['trace' => 1]));
 
         Activity::log('not-a-kind', 'ignored');
         $this->assertSame(1, $this->db()->table(Tables::ACTIVITY)->count());

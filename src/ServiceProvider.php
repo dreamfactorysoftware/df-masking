@@ -3,12 +3,21 @@
 namespace DreamFactory\Core\Masking;
 
 use DreamFactory\Core\Enums\LicenseLevel;
+use DreamFactory\Core\Masking\Callers\FirstDefaults;
+use DreamFactory\Core\Masking\Console\DecisionsCommand;
 use DreamFactory\Core\Masking\Console\MaskingCommand;
+use DreamFactory\Core\Masking\Decisions\Gone;
+use DreamFactory\Core\Masking\Resources\DataDecision;
 use DreamFactory\Core\Masking\Resources\DataMasking;
+use DreamFactory\Core\Masking\Resources\DataSheet;
+use DreamFactory\Core\Masking\Support\CallerColumns;
+use DreamFactory\Core\Masking\Support\MaskingPart;
+use DreamFactory\Core\Masking\Support\MadeUpData;
 use DreamFactory\Core\Masking\Support\PolicyVersion;
 use DreamFactory\Core\Masking\Support\Tables;
 use DreamFactory\Core\System\Components\SystemResourceManager;
 use DreamFactory\Core\System\Components\SystemResourceType;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\ServiceProvider as BaseServiceProvider;
@@ -19,12 +28,13 @@ use Illuminate\Support\ServiceProvider as BaseServiceProvider;
  * register():
  *  - merges config/df-masking.php
  *  - adds the Gold system resources `data_masking` (Data Masking) and `security_baseline`
- *    (Compliance baselines, when that class is present)
+ *    (Compliance baselines, when that class is present), and with a df-system that knows about
+ *    rules `data_sheet`, `data_decision` and what Support\MaskingPart adds to drafts and files
  *  - lets Enforcement\Registrar attach its API event listeners. That happens in register() on
  *    purpose: df-core subscribes its ServiceEventHandler (and df-script its scriptable handler)
  *    in boot(), so listeners registered here run first and event scripts see masked data.
  *
- * boot(): migrations, the df:masking console command, cleanup listeners for deleted
+ * boot(): migrations, the console commands df:masking and masking:decisions, cleanup listeners for deleted
  * services, roles and users, Scanner\Hooks (background re-scan of a covered service after
  * it is created or changed), and a terminating callback that starts deferred background scans.
  */
@@ -35,6 +45,8 @@ class ServiceProvider extends BaseServiceProvider
     private const SECURITY_BASELINE = 'DreamFactory\\Core\\Masking\\Resources\\SecurityBaseline';
     private const REGISTRAR = 'DreamFactory\\Core\\Masking\\Enforcement\\Registrar';
     private const SCAN_HOOKS = 'DreamFactory\\Core\\Masking\\Scanner\\Hooks';
+    /** With this contract of df-system come drafts, key links that tell more, and the resources about rules. */
+    private const RULE_PART = 'DreamFactory\\Core\\System\\Contracts\\RulePart';
     private const SCAN_LAUNCHER = 'DreamFactory\\Core\\Masking\\Scanner\\ScanLauncher';
 
     public function register(): void
@@ -48,6 +60,10 @@ class ServiceProvider extends BaseServiceProvider
             $addTypes($this->app->make('df.system.resource'));
         } else {
             $this->app->resolving('df.system.resource', $addTypes);
+        }
+
+        if (interface_exists(self::RULE_PART)) {
+            $this->app->tag([MaskingPart::class], constant(self::RULE_PART . '::TAG'));
         }
 
         if (class_exists(self::REGISTRAR)) {
@@ -66,10 +82,17 @@ class ServiceProvider extends BaseServiceProvider
         $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
 
         if ($this->app->runningInConsole()) {
-            $this->commands([MaskingCommand::class]);
+            $this->commands([MaskingCommand::class, DecisionsCommand::class]);
+            // No lock through the cache: a second run at the same time finds nothing left to do.
+            $this->callAfterResolving(Schedule::class, static function (Schedule $schedule): void {
+                if (DecisionsCommand::there() !== []) {
+                    $schedule->command('masking:decisions')->everyFiveMinutes();
+                }
+            });
         }
 
         $this->registerCleanupListeners();
+        FirstDefaults::register($this->app['events']);
 
         // Background re-scan of a covered service when it is created or changed. Registered in
         // boot() (after df-core's ServiceEventHandler, which purges the stale service config
@@ -120,6 +143,26 @@ class ServiceProvider extends BaseServiceProvider
                 'read_only' => false,
             ]));
         }
+        if (interface_exists(self::RULE_PART) && $df->getResourceType('data_sheet') === null) {
+            $df->addType(new SystemResourceType([
+                'name' => 'data_sheet',
+                'label' => 'Data Sheet',
+                'description' => 'Read-only: which values every role gets of every table, by kind of personal data.',
+                'class_name' => DataSheet::class,
+                'subscription_required' => LicenseLevel::GOLD,
+                'singleton' => true,
+                'read_only' => true,
+            ]));
+            $df->addType(new SystemResourceType([
+                'name' => 'data_decision',
+                'label' => 'Data Decisions',
+                'description' => 'Who decides about the data of an API, what they were asked and what they said.',
+                'class_name' => DataDecision::class,
+                'subscription_required' => LicenseLevel::GOLD,
+                'singleton' => false,
+                'read_only' => false,
+            ]));
+        }
     }
 
     /**
@@ -136,7 +179,10 @@ class ServiceProvider extends BaseServiceProvider
             self::cleanup(function () use ($id): void {
                 if ($id > 0) {
                     DB::table(Tables::COLUMN)->where('service_id', $id)->delete();
+                    CallerColumns::forgetService($id);
+                    MadeUpData::forget($id);
                     DB::table(Tables::SCAN)->where('service_id', $id)->update(['service_id' => null]);
+                    Gone::service($id);
                 }
             });
         });
@@ -148,6 +194,8 @@ class ServiceProvider extends BaseServiceProvider
             self::cleanup(function () use ($id): void {
                 if ($id > 0) {
                     DB::table(Tables::ROLE_ACCESS)->where('role_id', $id)->delete();
+                    CallerColumns::forgetRole($id);
+                    Gone::role($id);
                 }
             });
         });

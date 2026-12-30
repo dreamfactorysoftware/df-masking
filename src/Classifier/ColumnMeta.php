@@ -17,6 +17,7 @@ final class ColumnMeta
         public readonly bool $isUnique = false,
         public readonly ?string $comment = null,
         public readonly bool $sampleable = true,
+        public readonly ?string $refField = null,
     ) {
     }
 }

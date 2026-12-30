@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DreamFactory\Core\Masking\Enforcement\Filter;
 
+use DreamFactory\Core\Masking\Masking\Masker;
 use DreamFactory\Core\Masking\Support\Catalog;
 
 /**
@@ -15,7 +16,8 @@ use DreamFactory\Core\Masking\Support\Catalog;
  * | restricted, free_text | unknown        | unknown                                          | allowed       |
  *
  * IN lists longer than 25 values on a masked column, functions or expressions over a masked
- * column, and comparisons DreamFactory cannot split that mention one are unknown too.
+ * column, and comparisons DreamFactory cannot split that mention one are unknown too. So is a
+ * comparison of a date column with the year or month it is shown as (Masker::PARTIAL_DATES).
  *
  * Reads: a comparison the caller may not evaluate is UNKNOWN, as SQL treats NULL,
  * and a row is returned only when the whole filter is TRUE under three-valued logic. The filter
@@ -75,7 +77,7 @@ final class FilterRewriter
     private const NEGATABLE = ['LIKE', 'CONTAINS', 'STARTS WITH', 'ENDS WITH'];
 
     /**
-     * @param array<string,array{name:string,tier:string}> $hidden lower-cased field name (as the
+     * @param array<string,array{name:string,tier:string,format?:string}> $hidden lower-cased field name (as the
      *        client writes it: DreamFactory alias or column name) => display name + tier, for
      *        columns the caller does not see in clear
      * @param list<string> $falseFields DreamFactory field names of real columns (no db_function)
@@ -167,6 +169,36 @@ final class FilterRewriter
         return ['ok' => $violations === [], 'violations' => $violations, 'uncertain' => false];
     }
 
+    /**
+     * The masked columns a filter compares with a value and may: the stored values decide, whatever the caller sees.
+     *
+     * @return list<string> display names
+     */
+    public function compared(string $filter): array
+    {
+        $tree = trim($filter) === '' || !$this->mentionsHidden($filter) ? null : FilterParser::parse($filter);
+        $out = [];
+        if ($tree !== null) {
+            $this->collectCompared($tree, $out);
+        }
+
+        return array_values(array_unique($out));
+    }
+
+    private function collectCompared(array $node, array &$out): void
+    {
+        if ($node['t'] === 'term') {
+            if (!in_array($node['op'], self::NULL_OPS, true) && $this->allowsTerm($node) && ($name = $this->hiddenName($node)) !== null) {
+                $out[] = $name;
+            }
+
+            return;
+        }
+        foreach ($node['c'] as $child) {
+            $this->collectCompared($child, $out);
+        }
+    }
+
     /** True when there is any column to guard. */
     public function guardsAnything(): bool
     {
@@ -209,7 +241,26 @@ final class FilterRewriter
             return FieldToken::hiddenKey((string)$node['raw'], $this->hidden) === null;
         }
 
-        return $this->allows($node['field'], $node['op'], (int)$node['count']);
+        return $this->allows($node['field'], $node['op'], (int)$node['count']) && !$this->isPartialDate($node);
+    }
+
+    /** A date column compared with a date as it is shown: "born = 1984-03" is no date a database could look for. */
+    private function isPartialDate(array $node): bool
+    {
+        if (!in_array($node['op'], [...self::EQUALITY_OPS, ...self::LIST_OPS], true)) {
+            return false;
+        }
+        $key = FieldToken::hiddenKey((string)$node['field'], $this->hidden);
+        if ($key === null || !in_array($this->hidden[$key]['format'] ?? null, Masker::PARTIAL_DATES, true)) {
+            return false;
+        }
+        foreach (explode(',', (string)(FilterParser::splitComparison((string)$node['raw'])['value'] ?? '')) as $value) {
+            if (Masker::isPartialDate(trim($value, " \t()'\""))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** Display name of the masked column a term touches (null when none). */

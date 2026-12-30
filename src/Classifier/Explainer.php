@@ -96,9 +96,11 @@ final class Explainer
     {
         return match (true) {
             $how === 'strong' => 'strong phrase',
+            $how === 'last_digits' => $strength . ' phrase for the last digits',
             $how === 'comment' => 'strong phrase in the column comment',
             $how === 'plural' => 'weak phrase on a plural word, not promoted',
             $how === 'weak' => 'weak phrase without supporting context',
+            str_starts_with($how, 'review:') => 'weak phrase to review by ' . substr($how, 7),
             str_starts_with($how, 'promoted:') => 'weak phrase promoted by ' . substr($how, 9),
             str_starts_with($how, 'modifier:') => $strength . " phrase followed by modifier '" . substr($how, 9) . "' (demoted)",
             default => $strength . ' phrase',

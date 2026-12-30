@@ -21,6 +21,7 @@ use DreamFactory\Core\Masking\Support\Tables;
 use DreamFactory\Core\Masking\Tests\TestCase;
 use DreamFactory\Core\Utility\ServiceResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 
 /**
  * Shared harness for listener-level regression tests: DreamFactory's real event, request and
@@ -66,6 +67,7 @@ abstract class EnforcementHarness extends TestCase
         ]);
         $this->installServiceManager();
         $this->app->instance('request', Request::create('/api/v2/crm/_table/customers'));
+        Cache::put('service_mgr:crm', ['config' => ['cache_enabled' => false]]); // as DreamFactory keeps it
         Settings::set('mode', 'on');
         $this->listener = new Listener(new Masker(str_repeat("\x03", 32)));
     }
@@ -116,7 +118,7 @@ abstract class EnforcementHarness extends TestCase
 
             public function getServiceTypeByName($name)
             {
-                return ['crm' => 'mysql', 'mongo' => 'mongodb', 'system' => 'system'][$name] ?? null;
+                return ['crm' => 'mysql', 'mongo' => 'mongodb', 'system' => 'system', 'report' => 'php'][$name] ?? null;
             }
 
             public function getServiceIdByName($name)
@@ -136,7 +138,7 @@ abstract class EnforcementHarness extends TestCase
 
             public function getServiceType($type)
             {
-                $group = in_array($type, ['mysql', 'mongodb'], true) ? 'Database' : 'System';
+                $group = ['mysql' => 'Database', 'mongodb' => 'Database', 'php' => 'Script'][$type] ?? 'System';
 
                 return new class ($group) {
                     public function __construct(private string $group)

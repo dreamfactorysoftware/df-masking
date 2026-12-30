@@ -83,6 +83,7 @@ final class Harness
         Caller::forget();
         Coverage::forget();
         Formats::forget();
+        \DreamFactory\Core\Masking\Support\ColumnFormats::forget();
         Services::forget();
         NameOnly::forget();
 

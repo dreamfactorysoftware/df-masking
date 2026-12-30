@@ -77,17 +77,13 @@ final class Access
     /** Does a role see real values for a column of this tier (ignoring AI)? */
     public static function roleSeesTier(int $roleId, ?string $tier): bool
     {
-        $access = self::roleAccess($roleId);
-        if (!$access['enabled']) {
-            return false;
-        }
-
-        return $access['scope'] === 'all' || $tier !== Catalog::TIER_RESTRICTED;
+        return EffectiveValues::live()->sees(Subject::role($roleId), $tier);
     }
 
     /**
-     * Full real-value decision for a caller and a column tier: does the caller see the real value?
-     * (Mode is not considered here: callers short-circuit on mode first.)
+     * Does the caller see the real values of a column tier, where masking applies? (Callers
+     * short-circuit on RoleEnforcement::mode() first; EffectiveValues decides both.) Single columns
+     * the caller gets otherwise are asked about on their own (EffectiveValues::hidesColumn()).
      *
      * A console process without a session (scheduler, queue worker, MQTT/AMQP listeners calling
      * the API internally) has neither an admin grant nor a role, so it is masked like any other
@@ -96,19 +92,7 @@ final class Access
      */
     public static function callerSeesRealValues(Caller $caller, ?string $tier): bool
     {
-        if ($caller->isAi() && Settings::ai() !== 'same_as_admins') {
-            return false;
-        }
-        if ($caller->isSysAdmin()) {
-            if ($caller->userId() === null) {
-                return false;
-            }
-
-            return self::adminSeesRealValues($caller->userId());
-        }
-        $roleId = $caller->roleId();
-
-        return $roleId !== null && self::roleSeesTier($roleId, $tier);
+        return !EffectiveValues::live()->hidesTier(Subject::of($caller), $tier);
     }
 
     /** Parses '1h'|'8h'|'24h'|'7d'|'forever' into an expiry timestamp (null = forever). */
@@ -127,6 +111,7 @@ final class Access
     {
         self::$grants = self::$roles = null;
         self::$grantsVersion = self::$rolesVersion = null;
+        CallerColumns::forget();
     }
 
     /** @return array<int,int|null> */

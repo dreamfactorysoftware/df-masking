@@ -46,8 +46,13 @@ final class Glba
                     'refs' => ['16 CFR 314.4(c)(2)'],
                 ],
                 [
+                    'id' => Checks::MASKING_UNDECIDED,
+                    'title' => 'Every column is recognized or decided',
+                    'refs' => ['16 CFR 314.4(c)(2)'],
+                ],
+                [
                     'id' => Checks::MASKING_CLASSES,
-                    'title' => 'No account, card or tax numbers marked not sensitive',
+                    'title' => 'No account, card or tax numbers marked not personal',
                     'refs' => ['16 CFR 314.4(c)(1)', 'Interagency Guidelines III.C.1.a'],
                 ],
                 [

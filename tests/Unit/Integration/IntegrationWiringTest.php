@@ -78,6 +78,28 @@ final class IntegrationWiringTest extends TestCase
         $this->assertTrue(Services::isMissingSqliteFile($this->configOnly(['driver' => 'sqlite', 'database' => basename($missing)])));
     }
 
+    public function testEmptySqliteFileDetectionReadsTheConfigAndTheFileOnly(): void
+    {
+        Harness::boot();
+        $missing = $this->tempPath();
+        $empty = $this->tempPath();
+        touch($empty);
+        $used = $this->tempPath();
+        (new \PDO("sqlite:$used"))->exec('CREATE TABLE t (id INTEGER)');
+        $sqlite = fn (string $file) => $this->configOnly(['driver' => 'sqlite', 'database' => $file]);
+
+        $this->assertTrue(Services::isEmptySqliteFile($sqlite($missing)));
+        $this->assertFileDoesNotExist($missing, 'asking does not create the file');
+        $this->assertTrue(Services::isEmptySqliteFile($sqlite($empty)));
+        $this->assertFalse(Services::isEmptySqliteFile($sqlite($used)));
+        $this->assertFalse(Services::isEmptySqliteFile($sqlite(dirname($used))), 'a folder is not a database');
+        $this->assertFalse(Services::isEmptySqliteFile($sqlite(':memory:')));
+        $this->assertFalse(Services::isEmptySqliteFile($sqlite('{db_file}')), 'an unresolved lookup says nothing');
+        $this->assertFalse(Services::isEmptySqliteFile($this->configOnly(['driver' => 'mysql', 'database' => 'crm'])));
+        $this->assertFalse(Services::isEmptySqliteFile($this->configOnly([])));
+        $this->assertFalse(Services::isEmptySqliteFile(new \stdClass()));
+    }
+
     public function testScanSkipsASqliteServiceWithoutADatabaseFileAndNeverConnects(): void
     {
         Harness::boot();

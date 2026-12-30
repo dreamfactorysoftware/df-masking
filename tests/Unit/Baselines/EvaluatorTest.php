@@ -5,6 +5,7 @@ namespace DreamFactory\Core\Masking\Tests\Unit\Baselines;
 use DreamFactory\Core\Masking\Baselines\BaselineRegistry;
 use DreamFactory\Core\Masking\Baselines\Checks;
 use DreamFactory\Core\Masking\Baselines\Evaluator;
+use DreamFactory\Core\Masking\Baselines\Readers;
 use DreamFactory\Core\Masking\Baselines\State;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -93,12 +94,31 @@ final class EvaluatorTest extends TestCase
         return array_combine(BaselineRegistry::ids(), array_map(fn ($id) => [$id], BaselineRegistry::ids()));
     }
 
+    /** Where it could not be read who gets real values, nothing is said to be met. */
+    public function testWhoGetsRealValuesIsNotKnown(): void
+    {
+        foreach (['masking.mode', 'access.ai', 'access.roles_restricted'] as $check) {
+            $this->assertSame('unknown', self::control('hipaa', $check, self::good(['realReaders' => null]))['code'], $check);
+        }
+    }
+
+    public function testExceptionsWithAndWithoutAReason(): void
+    {
+        $reader = static fn (string $name, array $open): array => ['way' => 'key', 'name' => $name, 'role' => $name, 'places' => ['a' => 'identity', 'b' => 'identity'], 'open' => $open];
+        $some = self::control('hipaa', 'masking.mode', self::good(['realReaders' => [$reader('Web', []), $reader('Shop', ['b' => 'identity'])]]));
+        $this->assertSame(['fail', 'real_without_reason', ['callers' => 1, 'columns' => 1, 'with_reason' => 1]], [$some['status'], $some['code'], $some['params']]);
+        $this->assertStringContainsString('Shop. 1 more has a recorded reason.', $some['detail']);
+        $all = self::control('hipaa', 'masking.mode', self::good(['realReaders' => [$reader('Web', []), $reader('Shop', [])]]));
+        $this->assertSame(['pass', ['callers' => 2, 'columns' => 2]], [$all['status'], $all['params']]);
+    }
+
     #[DataProvider('baselineIds')]
     public function testWellRunInstancePassesEveryCheck(string $id): void
     {
         $controls = Evaluator::controls(BaselineRegistry::get($id), self::good());
         foreach ($controls as $control) {
-            $expected = Checks::isManual($control['id']) ? 'manual' : 'pass';
+            // The reads are in Logstash here: how long the request log is kept does not matter.
+            $expected = Checks::isManual($control['id']) ? 'manual' : ($control['id'] === Checks::PLATFORM_REQUEST_LOG_RETENTION ? 'na' : 'pass');
             $this->assertSame($expected, $control['status'], "$id {$control['id']}: {$control['detail']}");
             $this->assertSame(['kind' => 'none', 'route' => null], $control['fix']);
             $this->assertIsString($control['detail']);
@@ -108,6 +128,58 @@ final class EvaluatorTest extends TestCase
         $this->assertSame($score['pass'] + $score['manual'], $score['total']);
     }
 
+    public function testUndecidedColumnsAreTheirOwnOpenItem(): void
+    {
+        $state = self::good(['undecided' => 7]);
+        $this->assertSame('pass', self::control('hipaa', Checks::MASKING_REVIEW, $state)['status']);
+        $c = self::control('hipaa', Checks::MASKING_UNDECIDED, $state);
+        $this->assertSame(['fail', 'undecided', ['count' => 7]], [$c['status'], $c['code'], $c['params']]);
+        $this->assertSame('The scan recognized nothing in 7 columns, and nobody has decided about them yet.', $c['detail']);
+        $this->assertSame('Columns nobody has confirmed as not personal', $c['open_title']);
+        $this->assertSame('Columns are waiting for review', Checks::openTitle(Checks::MASKING_REVIEW, 'review'));
+        $this->assertSame(['kind' => 'link', 'route' => '/api-security/data-masking?filter=unchecked'], $c['fix']);
+        $this->assertSame('unknown', self::control('hipaa', Checks::MASKING_UNDECIDED, self::good(['undecided' => null]))['code']);
+    }
+
+    public function testUndecidedColumnsSayWhichWereNotChecked(): void
+    {
+        $c = self::control('hipaa', Checks::MASKING_UNDECIDED, self::good(['undecided' => 9, 'unchecked' => ['key_column' => 4, 'no_values' => 2]]));
+        $this->assertSame(['count' => 9, 'key_column' => 4, 'no_values' => 2], $c['params']);
+        $this->assertStringEndsWith(' Values not checked: 6 (key columns, or too few values).', $c['detail']);
+    }
+
+    public function testADecisionWithoutTheReasonItNeedsIsOpen(): void
+    {
+        $c = self::control('hipaa', Checks::MASKING_UNDECIDED, self::good(['withoutReason' => 2]));
+        $this->assertSame(['fail', 'no_reason', ['count' => 2]], [$c['status'], $c['code'], $c['params']]);
+        $this->assertStringStartsWith('2 columns are marked not personal without a reason', $c['detail']);
+        $this->assertSame(['kind' => 'link', 'route' => '/api-security/data-masking?filter=clear'], $c['fix']);
+
+        $c = self::control('hipaa', Checks::MASKING_UNDECIDED, self::good(['undecided' => 3, 'withoutReason' => 1]));
+        $this->assertSame(['undecided', ['count' => 3, 'no_reason' => 1]], [$c['code'], $c['params']]);
+        $this->assertStringContainsString('1 column is marked not personal without a reason', $c['detail']);
+        $this->assertSame('unknown', self::control('hipaa', Checks::MASKING_UNDECIDED, self::good(['withoutReason' => null]))['code']);
+
+        // The check about these decisions does not pass beside it.
+        $c = self::control('hipaa', Checks::MASKING_CLASSES, self::good(['withoutReason' => 1]));
+        $this->assertSame(['fail', 'no_reason', ['count' => 1]], [$c['status'], $c['code'], $c['params']]);
+        $this->assertSame('pass', self::control('hipaa', Checks::MASKING_CLASSES, self::good())['status']);
+    }
+
+    public function testRolesMaskedInEveryModeAreCounted(): void
+    {
+        $roles = [['role_id' => 3, 'name' => 'support', 'enabled' => false, 'scope' => 'except_restricted', 'enforce' => true]];
+        $c = self::control('hipaa', Checks::MASKING_MODE, self::good(['mode' => 'off', 'roles' => $roles, 'keys' => ['masked' => 3, 'total' => 5]]));
+        $this->assertSame(['fail', 'off'], [$c['status'], $c['code']]);
+        $this->assertSame('Masking is off: values are masked only for 1 role. 3 of 5 keys masked.', $c['detail']);
+        $this->assertSame(['roles_masked' => 1, 'keys_masked' => 3, 'keys' => 5], $c['params']);
+        $c = self::control('hipaa', Checks::MASKING_MODE, self::good(['mode' => 'preview', 'roles' => $roles]));
+        $this->assertSame('New keys get real values: values are masked only for 1 role.', $c['detail']);
+        $c = self::control('hipaa', Checks::MASKING_REVIEW, self::good(['mode' => 'off', 'roles' => $roles, 'verdicts' => ['masked' => 1, 'review' => 3, 'clear' => 0]]));
+        $this->assertSame('3 columns wait for review (masked only for single roles: masking is off).', $c['detail']);
+        $this->assertSame('pass', self::control('hipaa', Checks::MASKING_MODE, self::good(['roles' => $roles]))['status']);
+    }
+
     #[DataProvider('baselineIds')]
     public function testFreshInstanceFailsWithFixes(string $id): void
     {
@@ -115,8 +187,11 @@ final class EvaluatorTest extends TestCase
         $byId = array_column($controls, null, 'id');
         $this->assertSame('fail', $byId[Checks::MASKING_MODE]['status']);
         $this->assertSame('apply', $byId[Checks::MASKING_MODE]['fix']['kind']);
-        $this->assertSame('pass', $byId[Checks::ACCESS_AI]['status']);
-        $this->assertSame('pass', $byId[Checks::ACCESS_ADMINS_ALL]['status']);
+        // The defaults are right, but with masking Off nobody gets masked values.
+        foreach ([Checks::ACCESS_AI, Checks::ACCESS_ADMINS_ALL] as $check) {
+            $this->assertSame('fail', $byId[$check]['status']);
+            $this->assertSame(['kind' => 'link', 'route' => '/api-security/data-masking'], $byId[$check]['fix']);
+        }
         $this->assertSame('fail', $byId[Checks::PLATFORM_HTTPS]['status']);
         $this->assertSame('none', $byId[Checks::PLATFORM_HTTPS]['fix']['kind']);
         if (isset($byId[Checks::MASKING_SCANNED])) {
@@ -137,9 +212,156 @@ final class EvaluatorTest extends TestCase
     public function testMaskingMode(): void
     {
         $this->assertSame('fail', self::control('hipaa', Checks::MASKING_MODE, self::good(['mode' => 'preview']))['status']);
-        $this->assertStringContainsString('Preview', self::control('hipaa', Checks::MASKING_MODE, self::good(['mode' => 'preview']))['detail']);
+        $this->assertStringContainsString('New keys get real values', self::control('hipaa', Checks::MASKING_MODE, self::good(['mode' => 'preview']))['detail']);
         $this->assertSame('fail', self::control('hipaa', Checks::MASKING_MODE, self::good(['mode' => 'off']))['status']);
         $this->assertSame('pass', self::control('hipaa', Checks::MASKING_MODE, self::good(['mode' => 'on']))['status']);
+    }
+
+    public static function baselinesInEveryMode(): array
+    {
+        $out = [];
+        foreach (BaselineRegistry::ids() as $id) {
+            foreach (['off', 'preview', 'on'] as $mode) {
+                $out["$id $mode"] = [$id, $mode];
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * On an instance where every setting is right, only the masking mode changes: the checks
+     * about what callers get to see pass with masking On and fail otherwise; all others keep
+     * their status and detail.
+     */
+    #[DataProvider('baselinesInEveryMode')]
+    public function testChecksAboutWhatCallersSeePassOnlyWithMaskingOn(string $id, string $mode): void
+    {
+        $on = array_column(Evaluator::controls(BaselineRegistry::get($id), self::good()), null, 'id');
+        $now = array_column(Evaluator::controls(BaselineRegistry::get($id), self::good(['mode' => $mode])), null, 'id');
+        $end = $mode === 'preview'
+            ? ', but new keys get real values: nothing is masked yet.'
+            : ', but masking is off: values are not masked.';
+        $dependent = 0;
+        foreach ($now as $check => $control) {
+            if ($mode === 'on' || Checks::isManual($check)) {
+                $this->assertSame($on[$check], $control);
+                continue;
+            }
+            if ($check === Checks::MASKING_MODE) {
+                $this->assertSame('fail', $control['status']);
+                continue;
+            }
+            if (Checks::prepared($check) === null) {
+                $this->assertSame($on[$check], $control, "$check does not depend on the mode");
+                continue;
+            }
+            $dependent++;
+            $this->assertSame('pass', $on[$check]['status'], $check);
+            $this->assertSame('fail', $control['status'], $check);
+            $this->assertSame(Checks::prepared($check) . $end, $control['detail']);
+            $this->assertSame(['kind' => 'link', 'route' => '/api-security/data-masking'], $control['fix']);
+        }
+        if ($mode !== 'on') {
+            $this->assertGreaterThanOrEqual(3, $dependent, "$id has checks about what callers see");
+        }
+    }
+
+    public function testTheModeSentenceReadsWell(): void
+    {
+        $detail = fn (string $check, string $mode) => self::control('hipaa', $check, self::good(['mode' => $mode]))['detail'];
+        $this->assertSame('Masking for AI and MCP sessions is prepared, but new keys get real values: nothing is masked yet.', $detail(Checks::ACCESS_AI, 'preview'));
+        $this->assertSame('Masking for admins is prepared, but masking is off: values are not masked.', $detail(Checks::ACCESS_ADMINS_ALL, 'off'));
+        $this->assertSame('A super admin is designated, but new keys get real values: nothing is masked yet.', $detail(Checks::PLATFORM_ROOT_ADMIN, 'preview'));
+        $this->assertSame('Masking is off.', $detail(Checks::MASKING_MODE, 'off'));
+    }
+
+    /** A wrong setting is named and fixed first, whatever the mode is. */
+    #[DataProvider('baselinesInEveryMode')]
+    public function testAWrongSettingKeepsItsDetailAndFixInEveryMode(string $id, string $mode): void
+    {
+        $wrong = [
+            'ai' => 'same_as_admins', 'adminsMode' => 'all', 'formats' => ['date_of_birth' => 'token', 'card_number' => 'token'],
+            'roles' => [['role_id' => 3, 'name' => 'support', 'enabled' => true, 'scope' => 'all']],
+        ];
+        $on = array_column(Evaluator::controls(BaselineRegistry::get($id), self::good($wrong)), null, 'id');
+        $now = array_column(Evaluator::controls(BaselineRegistry::get($id), self::good($wrong + ['mode' => $mode])), null, 'id');
+        foreach ([Checks::ACCESS_AI, Checks::ACCESS_ADMINS_ALL, Checks::ACCESS_GRANT_EXPIRY, Checks::ACCESS_ROLES_RESTRICTED, Checks::MASKING_FORMAT] as $check) {
+            if (isset($now[$check])) {
+                $this->assertSame('fail', $now[$check]['status'], $check);
+                $this->assertSame($on[$check], $now[$check], $check);
+            }
+        }
+        // A check that does not apply stays 'na' in every mode.
+        $noFormats = ['apply' => []] + BaselineRegistry::get($id);
+        $this->assertSame('na', Evaluator::control(['id' => Checks::MASKING_FORMAT, 'title' => 't', 'refs' => []], $noFormats, self::good(['mode' => $mode]))['status']);
+    }
+
+    public function testReviewDetailFollowsTheMode(): void
+    {
+        $detail = fn (string $mode) => self::control('hipaa', Checks::MASKING_REVIEW, self::good([
+            'mode' => $mode, 'verdicts' => ['masked' => 1, 'review' => 3, 'clear' => 0],
+        ]))['detail'];
+        $this->assertSame('3 columns wait for review (masked until decided).', $detail('on'));
+        $this->assertSame('3 columns wait for review (not masked yet: new keys get real values).', $detail('preview'));
+        $this->assertSame('3 columns wait for review (not masked: masking is off).', $detail('off'));
+    }
+
+    private static function emptyDatabase(array $override = []): array
+    {
+        return $override + ['id' => 7, 'name' => 'local', 'label' => 'Local', 'type' => 'sqlite', 'created_at' => null, 'last_scan_at' => null, 'empty' => true];
+    }
+
+    /** A database without tables is nothing to scan: alone, the checks about scanned columns do not apply. */
+    #[DataProvider('baselineIds')]
+    public function testAnInstanceWithOnlyAnEmptyDatabaseHasNothingToScan(string $id): void
+    {
+        $none = ['verdicts' => ['masked' => 0, 'review' => 0, 'clear' => 0], 'adminCleared' => []];
+        foreach ([['covered' => [self::emptyDatabase()]], ['covered' => [self::emptyDatabase(['last_scan_at' => self::NOW - 90 * 86400])]], ['covered' => []]] as $covered) {
+            $controls = Evaluator::controls(BaselineRegistry::get($id), self::good($none + $covered));
+            foreach ($controls as $control) {
+                if (in_array($control['id'], [Checks::MASKING_SCANNED, Checks::MASKING_REVIEW, Checks::MASKING_CLASSES], true)) {
+                    $this->assertSame('na', $control['status'], $control['id']);
+                    $this->assertSame(['kind' => 'none', 'route' => null], $control['fix']);
+                }
+            }
+            $score = Evaluator::score($controls);
+            $this->assertSame(count(array_filter($controls, fn ($c) => $c['status'] !== 'na')), $score['total'], 'na is not scored');
+        }
+    }
+
+    public function testEmptyDatabasesAreNamedButNotCounted(): void
+    {
+        $crm = self::good()->covered[0];
+        $c = self::control('hipaa', Checks::MASKING_SCANNED, self::good(['covered' => [self::emptyDatabase()]]));
+        $this->assertSame('Nothing to scan in Local (no tables yet).', $c['detail']);
+        $c = self::control('hipaa', Checks::MASKING_REVIEW, self::good(['verdicts' => ['masked' => 0, 'review' => 0, 'clear' => 0], 'covered' => [self::emptyDatabase()]]));
+        $this->assertSame('No database has tables yet, so there are no columns to check.', $c['detail']);
+
+        $c = self::control('hipaa', Checks::MASKING_SCANNED, self::good(['covered' => [$crm, self::emptyDatabase()]]));
+        $this->assertSame('pass', $c['status']);
+        $this->assertSame('The SQL service was scanned in the last 30 days. Nothing to scan in Local (no tables yet).', $c['detail']);
+        $this->assertSame('pass', self::control('hipaa', Checks::MASKING_MODE, self::good(['covered' => [$crm, self::emptyDatabase()]]))['status']);
+
+        // The other databases are still judged on their own.
+        $stale = ['last_scan_at' => null] + $crm;
+        $c = self::control('hipaa', Checks::MASKING_SCANNED, self::good(['covered' => [$stale, self::emptyDatabase()]]));
+        $this->assertSame('fail', $c['status']);
+        $this->assertSame('1 of 1 SQL services not scanned in the last 30 days: CRM.', $c['detail']);
+        $this->assertSame('No database has been scanned yet, so no column is classified.',
+            self::control('hipaa', Checks::MASKING_REVIEW, self::good(['covered' => [$stale, self::emptyDatabase()]]))['detail']);
+        // Databases Data Masking cannot scan stay a hand check.
+        $c = self::control('hipaa', Checks::MASKING_SCANNED, self::good(['covered' => [self::emptyDatabase()],
+            'uncovered' => [['id' => 9, 'name' => 'mongo', 'label' => 'Mongo', 'type' => 'mongodb']]]));
+        $this->assertSame('manual', $c['status']);
+        // Columns stored for a service that is turned off now are still counted: there is something to check.
+        foreach ([Checks::MASKING_REVIEW => 'No columns waiting for review.',
+                     Checks::MASKING_CLASSES => 'No column detected as protected data (score 70 or more) is marked not personal.'] as $check => $detail) {
+            $c = self::control('hipaa', $check, self::good(['covered' => [self::emptyDatabase()], 'verdicts' => ['masked' => 4, 'review' => 0, 'clear' => 0], 'adminCleared' => []]));
+            $this->assertSame(['pass', $detail], [$c['status'], $c['detail']], $check);
+        }
+        $c = self::control('hipaa', Checks::MASKING_REVIEW, self::good(['covered' => [self::emptyDatabase()], 'verdicts' => ['masked' => 0, 'review' => 2, 'clear' => 0]]));
+        $this->assertSame('fail', $c['status']);
     }
 
     public function testScanned(): void
@@ -175,11 +397,11 @@ final class EvaluatorTest extends TestCase
         $state = self::good(['adminCleared' => ['special_category' => 2, 'email' => 5]]);
         $hipaa = self::control('hipaa', Checks::MASKING_CLASSES, $state);
         $this->assertSame('fail', $hipaa['status']);
-        $this->assertSame('7 columns detected as Email, Health & special category (score 70 or more) are marked not sensitive.', $hipaa['detail']);
+        $this->assertSame('7 columns detected as Email, Health & special category (score 70 or more) are marked not personal.', $hipaa['detail']);
         $this->assertSame('/api-security/data-masking?filter=clear', $hipaa['fix']['route']);
         $this->assertSame('pass', self::control('pci_dss', Checks::MASKING_CLASSES, $state)['status']);
         $soc2 = self::control('soc2', Checks::MASKING_CLASSES, $state);
-        $this->assertSame('2 columns detected as Health & special category (score 70 or more) are marked not sensitive.', $soc2['detail']);
+        $this->assertSame('2 columns detected as Health & special category (score 70 or more) are marked not personal.', $soc2['detail']);
     }
 
     public function testFormats(): void
@@ -222,6 +444,19 @@ final class EvaluatorTest extends TestCase
         $this->assertSame('apply', $ai['fix']['kind']);
     }
 
+    public function testSingleColumnsWithRealValues(): void
+    {
+        $real = static fn (string $key, string $name, int $restricted = 0) => self::good(['realColumns' => [$key => ['name' => $name, 'columns' => 2, 'restricted' => $restricted]]]);
+        $ai = self::control('cjis', Checks::ACCESS_AI, $real('role:3:ai', 'support'));
+        $this->assertSame(['fail', 'some_columns', 'AI and MCP sessions get real values of 2 columns.', 'link'], [$ai['status'], $ai['code'], $ai['detail'], $ai['fix']['kind']]);
+        $this->assertSame('pass', self::control('cjis', Checks::ACCESS_AI, $real('role:3', 'support'))['status'], 'the people and keys of a role');
+        $admins = self::control('cjis', Checks::ACCESS_ADMINS_ALL, $real('admins', 'Administrators'));
+        $this->assertSame(['fail', 'some_columns'], [$admins['status'], $admins['code']]);
+        $this->assertSame('pass', self::control('hipaa', Checks::ACCESS_ROLES_RESTRICTED, $real('role:3', 'support'))['status']);
+        $role = self::control('hipaa', Checks::ACCESS_ROLES_RESTRICTED, $real('role:3', 'support', 1));
+        $this->assertSame(['fail', 'some_columns', '1 role sees restricted real values: support.'], [$role['status'], $role['code'], $role['detail']]);
+    }
+
     public function testRoles(): void
     {
         $roles = [
@@ -231,7 +466,12 @@ final class EvaluatorTest extends TestCase
         ];
         $c = self::control('pci_dss', Checks::ACCESS_ROLES_RESTRICTED, self::good(['roles' => $roles]));
         $this->assertSame('fail', $c['status']);
-        $this->assertSame('1 role sees restricted real values: support.', $c['detail']);
+        $this->assertSame('1 role is set to get restricted real values of any column found later: support.', $c['detail'], 'nobody with it reads one');
+        $reader = static fn (string $role): array => ['way' => Readers::KEY, 'name' => 'Key', 'role' => $role, 'places' => ['1|people|ssn' => 'restricted'], 'open' => []];
+        foreach (['support' => '1 role sees restricted real values: support.', 'analytics' => '1 role sees restricted real values: analytics. 1 role is set to get restricted real values of any column found later: support.'] as $role => $detail) {
+            $c = self::control('pci_dss', Checks::ACCESS_ROLES_RESTRICTED, self::good(['roles' => $roles, 'realReaders' => [$reader($role)]]));
+            $this->assertSame(['fail', $detail], [$c['status'], $c['detail']]);
+        }
     }
 
     public function testPlatformChecks(): void
@@ -297,14 +537,14 @@ final class EvaluatorTest extends TestCase
         $this->assertSame(['kind' => 'none', 'route' => null], $c['fix']);
     }
 
-    public function testDetailsNameAtMostThreeThings(): void
+    public function testDetailsLeaveNoNameOut(): void
     {
         $roles = [];
         foreach (['a', 'b', 'c', 'd', 'e'] as $i => $name) {
             $roles[] = ['role_id' => $i, 'name' => $name, 'enabled' => true, 'scope' => 'all'];
         }
-        $c = self::control('hipaa', Checks::ACCESS_ROLES_RESTRICTED, self::good(['roles' => $roles]));
-        $this->assertSame('5 roles see restricted real values: a, b, c +2 more.', $c['detail']);
+        $c = self::control('hipaa', Checks::ACCESS_ROLES_RESTRICTED, self::good(['roles' => $roles, 'realReaders' => null]));
+        $this->assertSame('5 roles see restricted real values: a, b, c, d, e.', $c['detail']);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -350,6 +590,7 @@ final class EvaluatorTest extends TestCase
         $mode = self::control('hipaa', Checks::MASKING_MODE, $state);
         $this->assertSame('fail', $mode['status']);
         $this->assertSame('Masking is on, but 1 database has never been scanned: Warehouse.', $mode['detail']);
+        $this->assertSame(['partly_scanned', 'Some databases have not been scanned'], [$mode['code'], $mode['open_title']]);
         $this->assertSame('link', $mode['fix']['kind']);
         // Review and class checks still judge what was scanned.
         $this->assertSame('pass', self::control('hipaa', Checks::MASKING_REVIEW, $state)['status']);
@@ -558,7 +799,7 @@ final class EvaluatorTest extends TestCase
             $this->assertSame(['kind' => 'link', 'route' => '/api-security/data-masking?filter=review'], $waiting['fix']);
         }
         $preview = self::control($id, Checks::MASKING_MODE, self::good(['mode' => 'preview', 'covered' => $unknown->covered]));
-        $this->assertSame('Masking is in Preview: values are not masked yet.', $preview['detail']);
+        $this->assertSame('New keys get real values: nothing is masked yet.', $preview['detail']);
         $this->assertSame('apply', $preview['fix']['kind']);
     }
 
@@ -566,7 +807,7 @@ final class EvaluatorTest extends TestCase
     public function testClassesDetailNamesTheThreshold(): void
     {
         $this->assertSame(
-            'No column detected as protected data (score 70 or more) is marked not sensitive.',
+            'No column detected as protected data (score 70 or more) is marked not personal.',
             self::control('hipaa', Checks::MASKING_CLASSES, self::good())['detail']
         );
     }
@@ -615,5 +856,48 @@ final class EvaluatorTest extends TestCase
             'APP_URL uses https (certificates and TLS versions are not checked).',
             self::control('pci_dss', Checks::PLATFORM_HTTPS, self::good())['detail']
         );
+    }
+
+    public function testAnOpenCheckSaysWhatIsWrong(): void
+    {
+        foreach (['hipaa', 'pci_dss', 'soc2', 'gdpr', 'cjis'] as $id) {
+            foreach ([self::fresh(), self::good(['mode' => 'off'])] as $state) {
+                foreach (Evaluator::controls(BaselineRegistry::get($id), $state) as $c) {
+                    if ($c['status'] === 'fail') {
+                        $this->assertNotEmpty($c['open_title'], $c['id']);
+                        $this->assertNotSame($c['title'], $c['open_title']);
+                    } else {
+                        $this->assertArrayNotHasKey('open_title', $c);
+                    }
+                }
+            }
+        }
+    }
+
+    public function testAFormatOfOneColumnCounts(): void
+    {
+        $own = fn (string $class, string $format) => self::control('hipaa', Checks::MASKING_FORMAT, self::good(['columnFormats' => [['class' => $class, 'format' => $format, 'columns' => 2]]]));
+        $this->assertSame('pass', $own('special_category', 'year')['status']);
+        $this->assertSame('pass', $own('national_id', 'number')['status']);
+        $this->assertSame('fail', $own('special_category', 'year_month')['status']);
+        $this->assertStringContainsString('2 columns of', $own('special_category', 'year_month')['detail']);
+    }
+
+    public function testAdminsMaskedInEveryModeAreNamed(): void
+    {
+        $this->assertStringContainsString('only for admins', self::control('hipaa', Checks::MASKING_MODE, self::good(['mode' => 'off', 'adminsMasked' => true]))['detail']);
+    }
+
+    /** Masked one by one in another mode: titles speak of who gets real values, not of the mode. */
+    public function testOpenTitlesWhenCallersAreMaskedOneByOne(): void
+    {
+        $title = fn (string $id, array $s) => self::control('hipaa', $id, self::good(['mode' => 'preview'] + $s))['open_title'] ?? 'passes';
+        $this->assertSame('AI and MCP sessions get real values', $title(Checks::ACCESS_AI, []));
+        $this->assertSame('AI and MCP sessions get real values', $title(Checks::ACCESS_AI, ['real' => ['key', 'agent']]));
+        $this->assertSame('New AI and MCP sessions get real values', $title(Checks::ACCESS_AI, ['real' => ['key']]));
+        $this->assertSame('Personal data is returned as real values', $title(Checks::MASKING_MODE, ['real' => ['admin']]));
+        $this->assertSame('New keys get real values', $title(Checks::MASKING_MODE, ['real' => []]));
+        $this->assertSame('passes', $title(Checks::ACCESS_ADMINS_ALL, ['adminsMasked' => true, 'adminsMode' => 'none']));
+        $this->assertSame('Admins get real values without a grant', $title(Checks::ACCESS_ADMINS_ALL, []));
     }
 }

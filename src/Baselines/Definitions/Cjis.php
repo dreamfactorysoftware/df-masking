@@ -31,7 +31,7 @@ final class Cjis
                 ],
                 [
                     'id' => Checks::MASKING_CLASSES,
-                    'title' => 'No identifiers or criminal history marked not sensitive',
+                    'title' => 'No identifiers or criminal history marked not personal',
                     'refs' => ['CJIS AC-3'],
                 ],
                 [
@@ -80,6 +80,7 @@ final class Cjis
                     'id' => Checks::PLATFORM_AUDIT,
                     'title' => 'Reads from every SQL database are logged',
                     'refs' => ['CJIS AU-2', 'CJIS AU-3', 'CJIS AU-12'],
+                    'params' => ['min_days' => 365],
                 ],
                 [
                     'id' => Checks::PLATFORM_LOG_RETENTION,

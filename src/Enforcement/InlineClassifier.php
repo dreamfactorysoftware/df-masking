@@ -4,10 +4,17 @@ declare(strict_types=1);
 
 namespace DreamFactory\Core\Masking\Enforcement;
 
+use DreamFactory\Core\Masking\Callers\LaterColumns;
 use DreamFactory\Core\Masking\Classifier\TypeMap;
 use DreamFactory\Core\Masking\Support\Activity;
+use DreamFactory\Core\Masking\Support\Caller;
+use DreamFactory\Core\Masking\Support\CallerColumns;
 use DreamFactory\Core\Masking\Support\PolicyVersion;
+use DreamFactory\Core\Masking\Support\Retry;
+use DreamFactory\Core\Masking\Support\Settings;
+use DreamFactory\Core\Masking\Support\Subject;
 use DreamFactory\Core\Masking\Support\Tables;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -63,12 +70,53 @@ final class InlineClassifier
         }
 
         $verdicts = self::withDerived($target, self::classify($target, $unknown), $masked);
+        if (LaterColumns::concernsAnybody()) {
+            self::insertWithWhatFollows($target, $verdicts, $dbTypes, $ordinal);
+        } else {
+            self::insert($target, $verdicts, $dbTypes, $ordinal);
+        }
+
+        PolicyVersion::bump();
+        Policy::forget();
+        self::queueScan($target, count($unknown));
+
+        return $verdicts === [] ? null : array_map(
+            fn (array $v) => ['class' => $v['class'], 'tier' => $v['tier'], 'verdict' => $v['verdict']],
+            $verdicts
+        );
+    }
+
+    /**
+     * Together with what follows for callers whose other personal columns are all covered: both are stored, or neither.
+     * If neither is, a request of a caller with covered columns fails; the others are answered as ever.
+     */
+    private static function insertWithWhatFollows(TableTarget $target, array $verdicts, array $dbTypes, array $ordinal): void
+    {
+        try {
+            LaterColumns::tell(Retry::transaction(static fn (): array => LaterColumns::follow(self::insert($target, $verdicts, $dbTypes, $ordinal, true))));
+        } catch (\Throwable $e) {
+            $who = Subject::of(Caller::current());
+            $callers = Settings::callersWithColumns();
+            if (($callers[(string)$who->key()] ?? false) || ($callers[(string)$who->behind()->key()] ?? false)) {
+                throw $e;
+            }
+            Log::warning('df-masking: new columns could not be stored: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * @param array<string,array> $verdicts by real column name
+     * @param bool $whole within a transaction that is about all of them
+     * @return list<string> the places of the new personal columns
+     */
+    private static function insert(TableTarget $target, array $verdicts, array $dbTypes, array $ordinal, bool $whole = false): array
+    {
         $now = now();
-        $inserted = [];
+        $personal = [];
         foreach ($verdicts as $column => $v) {
             $evidence = $v['evidence'] ?? null;
             try {
-                DB::table(Tables::COLUMN)->insert([
+                $row = [
                     'service_id' => $target->serviceId,
                     'table_name' => $target->table,
                     'column_name' => (string)$column,
@@ -86,22 +134,23 @@ final class InlineClassifier
                     'ordinal' => $ordinal[$column] ?? null,
                     'created_at' => $now,
                     'updated_at' => $now,
-                ]);
-                $inserted[(string)$column] = ['class' => $v['class'], 'tier' => $v['tier'], 'verdict' => $v['verdict']];
+                ];
+                $insert = static fn () => DB::table(Tables::COLUMN)->insert($row);
+                // Within a transaction a savepoint: on PostgreSQL a failed INSERT would abort all of it.
+                $whole ? DB::transaction($insert) : $insert();
+                if ($v['verdict'] !== 'clear') {
+                    $personal[] = CallerColumns::place($target->serviceId, $target->table, (string)$column);
+                }
             } catch (\Throwable $e) {
+                if ($whole && !$e instanceof UniqueConstraintViolationException) {
+                    throw $e; // contention: all of it once more
+                }
                 // A concurrent request inserted it first (unique service/table/column): fine.
                 Log::debug('df-masking: inline classification row not inserted: ' . $e->getMessage());
             }
         }
 
-        PolicyVersion::bump();
-        Policy::forget();
-        self::queueScan($target, count($unknown));
-
-        return $verdicts === [] ? null : array_map(
-            fn (array $v) => ['class' => $v['class'], 'tier' => $v['tier'], 'verdict' => $v['verdict']],
-            $verdicts
-        );
+        return $personal;
     }
 
     /**

@@ -2,10 +2,19 @@
 
 namespace DreamFactory\Core\Masking\Baselines;
 
+use DreamFactory\Core\Masking\Support\Subject;
+use DreamFactory\Core\Masking\Callers\Reach;
+use DreamFactory\Core\Masking\Callers\Gets;
 use DreamFactory\Core\Masking\Enforcement\Policy;
+use DreamFactory\Core\Masking\Scanner\ScanVerdict;
+use DreamFactory\Core\Masking\Scanner\Services;
 use DreamFactory\Core\Masking\Support\Caller;
+use DreamFactory\Core\Masking\Support\AccessRules;
 use DreamFactory\Core\Masking\Support\Catalog;
+use DreamFactory\Core\Masking\Support\ColumnFormats;
 use DreamFactory\Core\Masking\Support\Coverage;
+use DreamFactory\Core\Masking\Support\ReasonNeeded;
+use DreamFactory\Core\Masking\Support\RoleEnforcement;
 use DreamFactory\Core\Masking\Support\ScanHistory;
 use DreamFactory\Core\Masking\Support\Settings;
 use DreamFactory\Core\Masking\Support\Tables;
@@ -29,22 +38,39 @@ final class State
      * @param array<string,string>|null $formats    class id => effective mask format (defaults included)
      * @param list<array{admin_id:int,name:string,email:?string,expires_at:?int}>|null $grants
      *        admin grants that have not expired yet (expires_at null = until turned off)
-     * @param list<array{role_id:int,name:string,enabled:bool,scope:string}>|null $roles dm_role_access rows
+     * @param list<array{role_id:int,name:string,enabled:bool,scope:string,enforce?:bool}>|null $roles dm_role_access rows
      * @param list<array{id:int,match:string,pattern:string,class:string,source:string}>|null $rules
      * @param array{masked:int,review:int,clear:int}|null $verdicts column counts
-     * @param array<string,int>|null  $adminCleared detected class => columns an admin marked "not sensitive"
+     * @param array<string,int>|null  $adminCleared detected class => columns an admin marked "not personal"
      *        (only confident detections: score at or above the mask threshold, see ADMIN_CLEARED_MIN_SCORE)
-     * @param list<array{id:int,name:string,label:string,type:string,created_at:?int,last_scan_at:?int,scan_error?:?string,scan_unknown?:bool}>|null $covered
+     * @param list<array{id:int,name:string,label:string,type:string,created_at:?int,last_scan_at:?int,scan_error?:?string,scan_unknown?:bool,empty?:bool}>|null $covered
      *        services Data Masking covers, with the finish time of the last successful scan that read each
      *        (a scan that could not read a service does not count), when a later scan could not
-     *        read it, why (scan_error), and scan_unknown = true when the scan history could not be
-     *        read (last_scan_at/scan_error are then unknown, not "never")
+     *        read it, why (scan_error), scan_unknown = true when the scan history could not be
+     *        read (last_scan_at/scan_error are then unknown, not "never"), and empty = true when
+     *        the database is known to have no tables, so there is nothing to scan (markEmpty())
      * @param array<string,mixed>     $platform     see capturePlatform(); a null value = could not be read
      * @param array<string,array{adopted_at:?int,adopted_by:?string,applied_at:?int,last_status:?array}>|null $adopted
      * @param array<string,string>    $errors       part => short reason (for the log and diagnostics)
      * @param list<array{id:int,name:string,label:string,type:string}>|null $uncovered
      *        active database services Data Masking cannot scan (MongoDB, Cassandra, DynamoDB, ...)
      * @param list<array{id:int,name:string,last_login_at:?int,created_at:?int}>|null $admins active sys admins
+     * @param int|null $undecided columns the scan recognized nothing in and nobody decided about
+     * @param array<string,int> $unchecked those of them whose values the scan could not check, by reason
+     *        (key_column, no_values, few_values)
+     * @param int|null $withoutReason columns marked not personal without the reason they need (ReasonNeeded)
+     * @param array{masked:int,total:int}|null $keys keys that read sensitive columns and how many of them get them
+     *        masked; read only while a role is masked in every mode, null otherwise
+     * @param bool $adminsMasked masking applies to administrators in every mode
+     * @param bool $aiAdminsMasked AI sessions of administrators are masked in every mode
+     * @param list<array{class:string,format:string,columns:int}>|null $columnFormats formats chosen for single columns
+     * @param list<string>|null $real the ways (Readers) in which somebody gets real values; read only while masking is
+     *        not on and somebody is masked in every mode, null otherwise
+     * @param array<string,array{name:string,columns:int,restricted:int}> $realColumns callers (Subject::key()) who get
+     *        single columns real that they would get masked in general, where masking applies
+     * @param list<array{way:string,name:string,role:?string,places:array<string,string>,open:array<string,string>}>|null $realReaders
+     *        active keys, agents and people who get personal columns as they are stored where masking applies, and the
+     *        columns no reason is on record for (RealReaders)
      */
     public function __construct(
         public readonly int $now,
@@ -63,16 +89,57 @@ final class State
         public readonly array $errors = [],
         public readonly ?array $uncovered = [],
         public readonly ?array $admins = [],
+        public readonly ?int $undecided = 0,
+        public readonly ?array $keys = null,
+        public readonly array $unchecked = [],
+        public readonly ?int $withoutReason = 0,
+        public readonly bool $adminsMasked = false,
+        public readonly bool $aiAdminsMasked = false,
+        public readonly ?array $columnFormats = null,
+        public readonly ?array $real = null,
+        public readonly array $realColumns = [],
+        public readonly ?array $realReaders = [],
     ) {
     }
 
     /**
-     * An admin "not sensitive" decision counts against masking.classes only when the column was
+     * An admin "not personal" decision counts against masking.classes only when the column was
      * detected with at least this score: the rule pack's mask threshold (bands.enforce and
      * name_only.enforce in resources/rules/pack.json). Rejecting a lower-scored suggestion that
      * was only waiting for review is the review working as intended.
      */
     public const ADMIN_CLEARED_MIN_SCORE = 70;
+
+    /** The same state with some of the settings otherwise. */
+    public function with(array $changes): self
+    {
+        return new self(...array_replace(get_object_vars($this), $changes));
+    }
+
+    /**
+     * As it would be with other settings of who gets masked values, before they are stored.
+     */
+    public function withRules(AccessRules $rules, Reach $reach): self
+    {
+        $readers = new Readers(null, $rules);
+        $names = array_column($this->roles ?? [], 'name', 'role_id');
+        $roles = [];
+        foreach ($rules->roles as $id => $row) {
+            $roles[] = ['role_id' => $id, 'name' => $names[$id] ?? $reach->roleName($id) ?? "role $id"]
+                + array_intersect_key($row, array_flip(['enabled', 'scope', 'enforce', 'enforce_ai', 'apply_always']));
+        }
+        $grants = array_filter($this->grants ?? [], static fn (array $g): bool => array_key_exists($g['admin_id'], $rules->grants));
+
+        return $this->with([
+            'mode' => $rules->mode, 'ai' => $rules->ai, 'adminsMode' => $rules->adminsMode,
+            'adminsMasked' => $rules->adminsMasked, 'aiAdminsMasked' => $rules->aiAdminsMasked,
+            'roles' => $this->roles === null ? null : $roles, 'grants' => $this->grants === null ? null : array_values($grants),
+            'realColumns' => self::realColumnsWith($rules, $reach),
+            'realReaders' => RealReaders::of($rules, $reach),
+            'real' => $rules->mode === 'on' || !$rules->maskAnyoneAlways() ? null : $readers->waysToRealValues(),
+            'keys' => $this->roles === null || self::enforcedNames($roles) === [] ? null : $readers->keys(),
+        ]);
+    }
 
     /** True when $id is adopted (tracked). */
     public function isAdopted(string $id): bool
@@ -110,10 +177,14 @@ final class State
         $rules = self::part('rules', $errors, fn () => self::captureRules());
         $verdicts = self::part('verdicts', $errors, fn () => self::captureVerdicts());
         $adminCleared = self::part('admin_cleared', $errors, fn () => self::captureAdminCleared());
-        $covered = self::part('coverage', $errors, fn () => self::captureCovered());
+        $covered = self::part('coverage', $errors, fn () => self::markEmpty(self::captureCovered()));
         $uncovered = self::part('uncovered', $errors, fn () => self::captureUncovered());
         $adopted = self::part('adoption', $errors, fn () => self::captureAdopted());
         $admins = self::part('admins', $errors, fn () => self::captureAdmins());
+        $undecided = self::part('undecided', $errors, fn () => self::captureUndecided());
+        $withoutReason = self::part('without_reason', $errors, fn () => ReasonNeeded::missing());
+        $keys = self::enforcedNames($roles) === [] ? null : self::part('keys', $errors, fn () => (new Readers())->keys());
+        $realReaders = self::part('real_readers', $errors, fn () => RealReaders::of(AccessRules::stored(), new Reach()));
         $platform = self::capturePlatform($errors, $covered);
 
         return new self(
@@ -133,6 +204,16 @@ final class State
             errors: $errors,
             uncovered: $uncovered,
             admins: $admins,
+            undecided: $undecided === null ? null : array_sum($undecided),
+            keys: $keys,
+            unchecked: array_diff_key($undecided ?? [], ['' => 0]),
+            withoutReason: $withoutReason,
+            adminsMasked: Settings::adminsMasked(),
+            aiAdminsMasked: Settings::aiAdminsMasked(),
+            real: $mode === 'on' || !Settings::anyoneMaskedAlways() ? null : self::part('real', $errors, fn () => (new Readers())->waysToRealValues()),
+            columnFormats: self::part('column_formats', $errors, fn () => self::captureColumnFormats()),
+            realColumns: self::part('real_columns', $errors, fn () => self::captureRealColumns()) ?? [],
+            realReaders: $realReaders,
         );
     }
 
@@ -182,6 +263,79 @@ final class State
         return $formats;
     }
 
+    /** @return list<array{class:string,format:string,columns:int}> */
+    private static function captureColumnFormats(): array
+    {
+        if (!ColumnFormats::stored()) {
+            return [];
+        }
+        $n = [];
+        foreach (DB::table(Tables::COLUMN . ' as c')->join('service as s', 's.id', '=', 'c.service_id')
+            ->whereNotNull('c.' . ColumnFormats::COLUMN)->whereIn('c.verdict', ['masked', 'review'])
+            ->get(array_map(static fn (string $f) => 'c.' . $f, ['class', 'column_name', ...ColumnFormats::columns()])) as $row) {
+            $format = Catalog::has($row->class) ? ColumnFormats::of($row) : null;
+            if ($format !== null) {
+                $n[$row->class][$format] = ($n[$row->class][$format] ?? 0) + 1;
+            }
+        }
+        $out = [];
+        foreach ($n as $class => $formats) {
+            foreach ($formats as $format => $columns) {
+                $out[] = ['class' => (string)$class, 'format' => $format, 'columns' => $columns];
+            }
+        }
+
+        return $out;
+    }
+
+    /** The settings in the form EffectiveValues takes, as they work where masking applies. */
+    public function accessRules(): AccessRules
+    {
+        $roles = [];
+        foreach ($this->roles ?? [] as $role) {
+            $roles[$role['role_id']] = array_replace(AccessRules::NO_ROLE, array_intersect_key($role, AccessRules::NO_ROLE));
+        }
+
+        return new AccessRules($this->mode, $this->ai, $this->adminsMode, $this->adminsMasked, $this->aiAdminsMasked, $roles, array_column($this->grants ?? [], 'expires_at', 'admin_id'));
+    }
+
+    /** @return array<string,array{name:string,columns:int,restricted:int}> */
+    private static function captureRealColumns(): array
+    {
+        if (Settings::callersWithColumns() === []) {
+            return [];
+        }
+
+        return self::realColumnsWith(AccessRules::stored(), new Reach());
+    }
+
+    /** @return array<string,array{name:string,columns:int,restricted:int}> single columns that come real, by who they are set for */
+    public static function realColumnsWith(AccessRules $rules, Reach $reach): array
+    {
+        $rules = clone $rules;
+        $rules->mode = 'on'; // as the settings work where masking applies, like the other checks of access
+        $gets = new Gets($rules, $reach);
+        $out = [];
+        foreach (array_keys($rules->columns) as $key) {
+            $who = Subject::fromKey((string)$key);
+            if ($who === null) {
+                continue;
+            }
+            $n = ['name' => $who->admin ? 'Administrators' : ($who->isNobody() ? 'New keys and scripts' : (string)$reach->roleName((int)$who->roleId)), 'columns' => 0, 'restricted' => 0];
+            foreach ($gets->exceptions($who) as $place) {
+                if ($gets->column($who, $place)) {
+                    $n['columns']++;
+                    $n['restricted'] += $reach->column($place)->tier === Catalog::TIER_RESTRICTED ? 1 : 0;
+                }
+            }
+            if ($n['columns'] > 0) {
+                $out[(string)$key] = $n;
+            }
+        }
+
+        return $out;
+    }
+
     private static function captureGrants(int $now): array
     {
         $rows = DB::table(Tables::ADMIN_GRANT . ' as g')
@@ -211,7 +365,7 @@ final class State
         $rows = DB::table(Tables::ROLE_ACCESS . ' as ra')
             ->leftJoin('role as r', 'r.id', '=', 'ra.role_id')
             ->orderBy('ra.role_id')
-            ->get(['ra.role_id', 'ra.enabled', 'ra.scope', 'r.name']);
+            ->get(array_merge(array_map(static fn ($c) => 'ra.' . $c, RoleEnforcement::columns()), ['r.name']));
 
         $roles = [];
         foreach ($rows as $row) {
@@ -220,10 +374,50 @@ final class State
                 'name' => is_string($row->name) && $row->name !== '' ? $row->name : ('role ' . $row->role_id),
                 'enabled' => (bool)$row->enabled,
                 'scope' => (string)$row->scope,
+                'enforce' => (bool)($row->{RoleEnforcement::COLUMN} ?? false),
+                'enforce_ai' => (bool)($row->{RoleEnforcement::AI_COLUMN} ?? false),
+                'apply_always' => (bool)($row->{RoleEnforcement::ALWAYS_COLUMN} ?? false),
             ];
         }
 
         return $roles;
+    }
+
+    /** @return list<string> names of the roles masked in every mode */
+    public function enforcedRoles(): array
+    {
+        return self::enforcedNames($this->roles);
+    }
+
+    private static function enforcedNames(?array $roles): array
+    {
+        return array_column(array_filter($roles ?? [], static fn (array $r) => !empty($r['enforce'])), 'name');
+    }
+
+    /** @return array<string,int> number of columns by why their values were not checked, '' = they were */
+    private static function captureUndecided(): array
+    {
+        $n = [];
+        $rows = DB::table(Tables::COLUMN . ' as c')
+            ->join('service as s', 's.id', '=', 'c.service_id')
+            ->where('c.verdict', 'clear')
+            ->where('c.source', '!=', 'admin')
+            ->select(['c.id', 'c.evidence'])
+            ->orderBy('c.id');
+        foreach ($rows->lazyById(1000, 'c.id', 'id') as $row) {
+            if (ScanVerdict::nothingRecognized($row->evidence)) {
+                $why = (string)ScanVerdict::unchecked($row->evidence);
+                $n[$why] = ($n[$why] ?? 0) + 1;
+            }
+        }
+
+        return $n;
+    }
+
+    /** @return list<array{id:int,match:string,pattern:string,class:string,source:string}> */
+    public static function storedRules(): array
+    {
+        return self::captureRules();
     }
 
     private static function captureRules(): array
@@ -361,6 +555,53 @@ final class State
                 ),
                 'scan_error' => null,
             ];
+        }
+
+        return $covered;
+    }
+
+    /**
+     * Databases with something to scan that no scan has read yet, by label.
+     *
+     * @return list<string>
+     */
+    public static function unscannedDatabases(): array
+    {
+        $open = array_filter(self::markEmpty(self::captureCovered()), static fn (array $s) => $s['last_scan_at'] === null
+            && empty($s['empty']) && empty($s['scan_unknown']));
+
+        return array_values(array_column($open, 'label'));
+    }
+
+    /**
+     * Marks the covered databases known to have no tables: SQLite services whose file does not
+     * exist yet or is empty, such as the Local SQL Database every DreamFactory installation
+     * starts with. The service configuration and the file decide, never the service name, and
+     * no database is connected to. The first table makes it a database to scan like any other.
+     *
+     * A service with stored columns, a failed scan or an unreadable scan history is not marked:
+     * a missing file may then be a storage problem, not an empty database. Other database types
+     * cannot be told without a connection, so they stay databases to scan.
+     *
+     * @param list<array<string,mixed>> $covered
+     * @return list<array<string,mixed>>
+     */
+    private static function markEmpty(array $covered): array
+    {
+        $files = array_filter($covered, static fn (array $service) => $service['type'] === 'sqlite'
+            && $service['scan_error'] === null && empty($service['scan_unknown']));
+        $stored = $files === [] ? [] : DB::table(Tables::COLUMN)->whereIn('service_id', array_column($files, 'id'))
+            ->distinct()->pluck('service_id')->map(static fn ($id) => (int)$id)->all();
+        foreach ($covered as $i => $service) {
+            $covered[$i]['empty'] = false;
+            if (!isset($files[$i]) || in_array($service['id'], $stored, true)) {
+                continue;
+            }
+            try {
+                $covered[$i]['empty'] = Services::isEmptySqliteFile(app('df.service')->getService($service['name']));
+            } catch (\Throwable $e) {
+                // cannot be told: a database to scan
+            }
         }
 
         return $covered;
@@ -548,6 +789,8 @@ final class State
      *   logger_installed (bool), logstash_events (?int events mapped to active Logstash services),
      *   logged_reads (?array<string,bool> covered service name => its data reads reach a Logstash
      *     service; see loggedReads()),
+     *   request_log (?array DreamFactory's own request log; see RequestLog::capture(); null = none,
+     *     or it could not be read, which the errors part platform.request_log tells),
      *   mongo_logs (bool: every API request goes to the MongoDB request log),
      *   compliance_installed (bool), service_reports (bool), root_admin (?bool),
      *   open_registration (?list<string> active user services that allow open registration),
@@ -602,6 +845,10 @@ final class State
             : self::part('platform.logged_reads', $errors, fn () => $p['logger_installed']
                 ? self::loggedReads(array_column($covered, 'name'))
                 : array_fill_keys(array_column($covered, 'name'), false));
+
+        $p['request_log'] = $covered === null
+            ? null
+            : self::part('platform.request_log', $errors, fn () => RequestLog::capture(array_column($covered, 'name')));
 
         $p['mongo_logs'] = self::installed(self::PROVIDER_MONGO_LOGS)
             && strtolower(trim((string)env('LOGSDB_ENABLED', ''))) === 'true';
@@ -736,7 +983,7 @@ final class State
         return filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
     }
 
-    private static function personName(object $row): string
+    public static function personName(object $row): string
     {
         $full = trim((string)($row->first_name ?? '') . ' ' . (string)($row->last_name ?? ''));
         if ($full !== '') {
@@ -749,6 +996,6 @@ final class State
             }
         }
 
-        return 'admin ' . ($row->admin_id ?? '?');
+        return isset($row->id) ? 'user ' . $row->id : 'admin ' . ($row->admin_id ?? '?');
     }
 }
